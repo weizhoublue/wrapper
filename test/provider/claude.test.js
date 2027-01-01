@@ -279,7 +279,7 @@ describe("Claude provider - createSession", () => {
 });
 
 describe("Claude provider - send", () => {
-  it("keeps thinking out of diagnostics", async () => {
+  it("returns thinking separately from stderr", async () => {
     const session = await createSession({ command: "node", timeout: 10 });
     session.input.push = () => session.events.push(
       { type: "assistant", message: { content: [{ type: "thinking", thinking: "FreeUsageLimitError" }] } },
@@ -288,8 +288,8 @@ describe("Claude provider - send", () => {
 
     try {
       const result = await send(session, "prompt");
-      assert.strictEqual(result.stderr, "FreeUsageLimitError");
-      assert.strictEqual(result.diagnostics, "");
+      assert.strictEqual(result.thinking, "FreeUsageLimitError");
+      assert.strictEqual(result.stderr, "");
     } finally {
       await closeSession(session);
     }

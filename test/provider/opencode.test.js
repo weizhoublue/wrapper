@@ -244,7 +244,7 @@ describe("opencode send - v2 quota error", () => {
 });
 
 describe("opencode send - reasoning", () => {
-  it("puts reasoning events on stderr, not stdout", async () => {
+  it("returns reasoning events as thinking, not stdout or stderr", async () => {
     mockSpawnFn = () => {
       const child = new EventEmitter();
       const events = [
@@ -263,8 +263,8 @@ describe("opencode send - reasoning", () => {
     try {
       const result = await send(session, "test prompt");
       assert.strictEqual(result.stdout, "answer");
-      assert.strictEqual(result.stderr, "thinking");
-      assert.strictEqual(result.diagnostics, "");
+      assert.strictEqual(result.thinking, "thinking");
+      assert.strictEqual(result.stderr, undefined);
     } finally {
       mockSpawnFn = null;
       await closeSession(session);
@@ -323,6 +323,42 @@ describe("opencode send - session flag", () => {
       const result = await send(session, "test prompt");
       assert.strictEqual(result.sessionId, null);
       assert.strictEqual(session.sessionId, null);
+    } finally {
+      mockSpawnFn = null;
+      await closeSession(session);
+    }
+  });
+
+  it("reports events while the process runs", async () => {
+    mockSpawnFn = () => {
+      const child = new EventEmitter();
+      child.stdout = Readable.from([
+        { type: "reasoning", part: { id: "r", text: "hmm" } },
+        { type: "tool_use", part: { tool: "shell", state: { title: "shell", input: { command: "ls" } } } },
+        { type: "tool_use", part: { tool: "read", state: { title: "read", input: { path: "a.txt" } } } },
+        { type: "text", part: { id: "m", text: "ok" } },
+      ].map((e) => JSON.stringify({ sessionID: "ses_1", ...e }) + "\n"));
+      child.stdout.on("end", () => setImmediate(() => {
+        child.stderr.emit("data", "warn\n");
+        child.emit("close", 0);
+      }));
+      child.stderr = new EventEmitter();
+      child.unref = () => {};
+      child.kill = () => {};
+      return child;
+    };
+
+    const events = [];
+    const session = await createSession({ command: "node", timeout: 10, onEvent: (e) => events.push(e) });
+    try {
+      await send(session, "hello");
+      assert.deepStrictEqual(events.filter((e) => e.type !== "session"), [
+        { type: "thinking", text: "hmm", id: "r" },
+        { type: "tool", text: "shell: ls" },
+        { type: "tool", text: "read: a.txt" },
+        { type: "message", text: "ok", id: "m" },
+        { type: "stderr", text: "warn\n" },
+      ]);
     } finally {
       mockSpawnFn = null;
       await closeSession(session);
@@ -416,6 +452,41 @@ describe("opencode e2e - fake v2 binary", () => {
       assert.strictEqual(records.length, 1);
       assert.strictEqual(records[0].type, "opencode");
       assert.ok(new Date(records[0].endExhausted) > new Date());
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("throttle skip after live output", () => {
+  it("keeps the whole stderr for a slow reader", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wrapper-opencode-e2e-"));
+    try {
+      const binDir = path.join(tmpDir, "bin");
+      fs.mkdirSync(binDir);
+      fs.writeFileSync(path.join(binDir, "opencode"), `#!${process.execPath}
+        const part = { id: "m", text: "x".repeat(500000) };
+        process.stdout.write(JSON.stringify({ type: "text", sessionID: "ses_big", part }) + "\\n");
+        process.exitCode = 1;
+      `);
+      fs.chmodSync(path.join(binDir, "opencode"), 0o755);
+      fs.writeFileSync(path.join(tmpDir, "throttle.json"), JSON.stringify([{
+        type: "codex", command: null,
+        startExhausted: new Date().toISOString(),
+        endExhausted: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+      }]));
+
+      const child = spawn(process.execPath, [mainJs, "run", "-t", "opencode", "-t", "codex", "hi"], {
+        env: { ...process.env, PATH: `${binDir}${path.delimiter}${process.env.PATH}`, WRAPPER_CONFIG_DIR: tmpDir },
+        stdio: ["ignore", "ignore", "pipe"],
+      });
+      const closed = new Promise((resolve) => child.on("close", resolve));
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+      let stderr = "";
+      child.stderr.on("data", (chunk) => { stderr += chunk; });
+
+      assert.strictEqual(await closed, 207);
+      assert.match(stderr, /\n\[agent session\]\n207\ncodex\n\n?$/);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

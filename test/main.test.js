@@ -87,7 +87,6 @@ describe("LimitMsg", () => {
       claude: { stdout: "", stderr: "FreeUsageLimitError" },
       codex: { stdout: "", stderr: "You've hit your usage limit" },
       copilot: { stdout: "", stderr: "You have exceeded your monthly quota" },
-      gemini: { stdout: "", stderr: "You have exhausted your capacity" },
       opencode: { stdout: "", stderr: "provider.quota: Insufficient balance" },
     };
     for (const [type, { stdout, stderr }] of Object.entries(samples)) {
@@ -139,13 +138,6 @@ describe("isQuotaExceeded", () => {
         type,
       );
     }
-  });
-
-  it("matches gemini stderr pattern", () => {
-    assert.strictEqual(
-      isQuotaExceeded("gemini", "", "You have exhausted your capacity"),
-      true,
-    );
   });
 
   it("matches claude stderr pattern", () => {
@@ -220,6 +212,15 @@ describe("buildStderrOutput", () => {
     assert.strictEqual(result.split("\n").slice(-5).join("\n"), "\n[agent session]\n1\ncodex\nsid-2");
   });
 
+  it("prints thinking in its own section before stderr", () => {
+    const result = buildStderrOutput("opencode", "sid-5", {
+      commandName: "opencode",
+      thinking: "a thought",
+      stderr: "a warning",
+    }, 0);
+    assert.ok(result.startsWith("\n[opencode] thinking:\na thought\n\n[opencode] stderr:\na warning\n"));
+  });
+
   it("empty stderr: labels present without content lines", () => {
     const result = buildStderrOutput("claude", "sid-3", {
       commandName: "claude",
@@ -227,6 +228,7 @@ describe("buildStderrOutput", () => {
       stderr: "",
     }, 0);
     assert.ok(result.includes("[claude] stderr:"));
+    assert.ok(!result.includes("[claude] thinking:"));
     assert.ok(!result.includes("[claude] error:"));
     assert.strictEqual(result.split("\n").slice(-5).join("\n"), "\n[agent session]\n0\nclaude\nsid-3");
   });
@@ -258,6 +260,8 @@ describe("timeout retry e2e - fake ACP copilot", () => {
         if (method !== "session/prompt") return;
         prompts++;
         if (prompts === 1) { hung = id; say(params.sessionId, "partial"); return; }
+        write({ method: "session/update", params: { sessionId: params.sessionId, update: {
+          sessionUpdate: "agent_thought_chunk", messageId: "t1", content: { type: "text", text: "pondering" } } } });
         say(params.sessionId, "done");
         write({ id, result: { stopReason: "end_turn" } });
       });
@@ -274,6 +278,7 @@ describe("timeout retry e2e - fake ACP copilot", () => {
 
       assert.strictEqual(result.code, EXIT_OK, result.stderr);
       assert.strictEqual(result.stdout.trim(), "done");
+      assert.match(result.stderr, /\[copilot\] thinking:\npondering\n\[copilot\] message:\ndone\n/);
       assert.strictEqual(result.stderr.trim().split("\n").pop(), "s1");
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });

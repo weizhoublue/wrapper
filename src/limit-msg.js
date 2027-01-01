@@ -10,7 +10,6 @@ const LimitMsg = {
     + "|You've reached your additional usage limit"
     + "|You've reached your weekly rate limit"
     + "|You've hit your session rate limit",
-  gemini: "You have exhausted your capacity",
   // 超额时，它的返回码 0，没有消息，无法检测
   agy: "",
   // opencode v2 超额时立即失败，JSON error 事件的 error.type 为以下之一

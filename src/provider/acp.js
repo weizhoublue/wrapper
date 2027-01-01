@@ -22,7 +22,6 @@ const AUTH_PATTERNS = [
 const AUTH_HINTS = {
   cursor: "Run: agent login\n  Or set: CURSOR_API_KEY",
   copilot: "Run: copilot (ensure GitHub Copilot CLI is authenticated)",
-  gemini: "Run: gemini auth login (or your gemini CLI login command)",
 };
 
 function isAuthError(err, childStderr = "") {
@@ -63,6 +62,7 @@ class NonInteractiveClient {
 
   async sessionUpdate(params) {
     this.notifications.push({ type: "session_update", params });
+    if (this.onEvent) emitUpdate(params.update, this.onEvent, this.provider);
   }
 
   async readTextFile(params) {
@@ -112,6 +112,25 @@ class CursorNonInteractiveClient extends NonInteractiveClient {
   }
 }
 
+// Pass a session update on to the live output.
+function emitUpdate(update, onEvent, provider) {
+  const id = update?.messageId;
+  const content = update?.content;
+  if (update?.sessionUpdate === "agent_thought_chunk") {
+    onEvent({ type: "thinking", text: content?.text || content?.thought, id });
+  } else if (update?.sessionUpdate === "agent_message_chunk" && content?.type === "text") {
+    let { text } = content;
+    // Copilot sends each notice whole and without a messageId: one per line.
+    if (provider === "copilot" && !id && text && !text.endsWith("\n")) text += "\n";
+    onEvent({ type: "message", text, id });
+  } else if (update?.sessionUpdate === "tool_call") {
+    const title = update.title || update.kind || "tool";
+    const command = update.rawInput?.command;
+    const text = typeof command === "string" && !title.includes(command) ? `${title}: ${command}` : title;
+    onEvent({ type: "tool", text });
+  }
+}
+
 function which(cmd) {
   const { spawnSync } = require("child_process");
   const result = spawnSync("which", [cmd], { stdio: "pipe" });
@@ -157,9 +176,7 @@ function extractErrorText(provider, notifications) {
     const last = chunks.at(-1)?.content.text || "";
     return last.startsWith("  Error: ") ? last : "";
   }
-  // Gemini: model failures reject the prompt. Only a failed slash command
-  // answers with an "Error:" chunk, and it is the only chunk of the turn.
-  return chunks.length === 1 ? chunks[0].content.text : "";
+  return "";
 }
 
 /** Map ACP prompt result to a process exit code for wrapper / CI. */
@@ -217,7 +234,7 @@ function extractThinking(notifications, response) {
   return parts.join("");
 }
 
-async function createSession({ command, timeout, resume, provider = "copilot" }) {
+async function createSession({ command, timeout, resume, provider = "copilot", onEvent }) {
   const { command: cmd, args } = splitCommand(command);
 
   const resolved = which(cmd);
@@ -232,7 +249,10 @@ async function createSession({ command, timeout, resume, provider = "copilot" })
   });
 
   let childStderr = "";
-  child.stderr.on("data", (chunk) => { childStderr += chunk.toString(); });
+  child.stderr.on("data", (chunk) => {
+    childStderr += chunk.toString();
+    onEvent?.({ type: "stderr", text: chunk.toString() });
+  });
 
   let childExitCode = null;
   child.on("exit", (code) => {
@@ -244,6 +264,7 @@ async function createSession({ command, timeout, resume, provider = "copilot" })
 
   const ClientClass = provider === "cursor" ? CursorNonInteractiveClient : NonInteractiveClient;
   const client = new ClientClass();
+  client.provider = provider;
   const stream = acp.ndJsonStream(
     Writable.toWeb(child.stdin),
     Readable.toWeb(child.stdout),
@@ -293,12 +314,14 @@ async function createSession({ command, timeout, resume, provider = "copilot" })
       sessionId = sessionResult.sessionId;
       log.debug("acp: new session id=%s", sessionId);
     }
+    onEvent?.({ type: "session", text: sessionId });
 
     return {
       child,
       connection,
       client,
       sessionId,
+      onEvent,
       provider,
       command,
       cmd,
@@ -328,10 +351,7 @@ async function createSession({ command, timeout, resume, provider = "copilot" })
 function collectOutput(session, response) {
   const stdout = extractText(session.client.notifications, response);
   const thinking = extractThinking(session.client.notifications, response);
-  // diagnostics is stderr without thinking, so quota detection ignores model text.
-  const diagnostics = session.childStderr();
-  const stderr = [thinking, diagnostics].filter(Boolean).join("\n");
-  return { stdout, stderr, diagnostics };
+  return { stdout, thinking, stderr: session.childStderr() };
 }
 
 // Replace a killed agent process with a new one that loads the same session.
@@ -339,7 +359,9 @@ async function reconnect(session) {
   const { command, provider, sessionId, deadline } = session;
   const timeout = deadline === Infinity ? 0 : Math.max(0.001, (deadline - Date.now()) / 1000);
   log.debug("acp: reconnecting session id=%s", sessionId);
-  const fresh = await createSession({ command, provider, timeout, resume: sessionId });
+  const fresh = await createSession({
+    command, provider, timeout, resume: sessionId, onEvent: session.onEvent,
+  });
   Object.assign(session, fresh, { deadline, broken: false });
 }
 
@@ -392,6 +414,8 @@ async function send(session, prompt) {
 
   let responsePromise;
   try {
+    // Set only while prompting: session/load replays the earlier turns.
+    session.client.onEvent = session.onEvent;
     responsePromise = session.connection.prompt({
       sessionId: session.sessionId,
       prompt: [{ type: "text", text: prompt }],
@@ -414,7 +438,8 @@ async function send(session, prompt) {
       response = await responsePromise;
     }
 
-    const { stdout, stderr, diagnostics } = collectOutput(session, response);
+    session.client.onEvent = null;
+    const { stdout, thinking, stderr } = collectOutput(session, response);
 
     let exitCode = inferAcpExitCode(
       session.provider, response, stdout, session.childStderr(),
@@ -428,8 +453,9 @@ async function send(session, prompt) {
     log.debug("acp: stopReason=%s exitCode=%d stdoutLen=%d",
       response.stopReason, exitCode, stdout.length);
 
-    return { stdout, stderr, diagnostics, sessionId: session.sessionId, exitCode };
+    return { stdout, thinking, stderr, sessionId: session.sessionId, exitCode };
   } catch (err) {
+    session.client.onEvent = null;
     if (err.message === "timeout") {
       log.debug("acp: timeout - cancelling prompt");
       // Snapshot first: agents may emit a "cancelled" notice while cancelling.

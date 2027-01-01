@@ -21,23 +21,30 @@ function sessionLabel() {
   return "-";
 }
 
+let beforeWrite = null;
+function setBeforeWrite(fn) { beforeWrite = fn; }
+
 function write(level, format, ...args) {
+  if (beforeWrite) beforeWrite();
   const msg = util.format(format, ...args);
   let line = `[wrapper][${RUN_ID}][${level}][${timestamp()}]`;
   if (context.agentName) {
     line += `[${context.agentName}][${sessionLabel()}]`;
   }
   line += ` ${msg}\n`;
-  // Retry on EAGAIN: occurs when test runner puts stderr fd in O_NONBLOCK mode
-  // and the pipe buffer is momentarily full under high debug output volume.
-  for (let i = 0; i < 3; i++) {
-    try {
-      fs.writeSync(process.stderr.fd, line);
-      return;
-    } catch (e) {
-      if (e.code !== "EAGAIN" || i === 2) throw e;
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
-    }
+  // A slow reader leaves live output queued, and a direct write would then jump
+  // ahead of it or fail with EAGAIN. Queue behind it instead.
+  if (process.stderr.writableLength > 0) {
+    process.stderr.write(line);
+    return;
+  }
+  try {
+    const written = fs.writeSync(process.stderr.fd, line);
+    // A non-blocking pipe may take only the start of a long line.
+    if (written < Buffer.byteLength(line)) process.stderr.write(Buffer.from(line).subarray(written));
+  } catch (e) {
+    if (e.code === "EAGAIN") process.stderr.write(line);
+    else if (e.code !== "EPIPE") throw e; // a reader that is gone must not stop the run
   }
 }
 
@@ -68,4 +75,4 @@ function clearContext() {
   context = { agentName: null, attempt: null, maxAttempts: null };
 }
 
-module.exports = { info, error, debug, warn, setDebug, isDebug, setContext, clearContext };
+module.exports = { info, error, debug, warn, setDebug, isDebug, setContext, clearContext, setBeforeWrite };

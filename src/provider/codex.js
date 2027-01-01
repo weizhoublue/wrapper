@@ -29,6 +29,47 @@ function extractThinking(events) {
   return parts.join("");
 }
 
+// "error" events also report retries that codex recovers from, so read them only on failure.
+function extractFailure(events) {
+  const failed = events.findLast((e) => e.type === "turn.failed" && e.error?.message);
+  if (failed) return failed.error.message;
+  return events.findLast((e) => e.type === "error" && e.message)?.message || "";
+}
+
+// Pass codex events on to the live output.
+function createEmitter(onEvent) {
+  const seenTools = new Set();
+  let lastError;
+  return (e) => {
+    const item = e.item;
+    const completed = e.type === "item.completed";
+    if (e.type === "thread.started") {
+      onEvent({ type: "session", text: e.thread_id });
+    } else if (e.type === "error" || e.type === "turn.failed") {
+      // A failed turn repeats the message of the preceding error event.
+      const message = e.message || e.error?.message;
+      if (message && message !== lastError) onEvent({ type: "stderr", text: `${message}\n` });
+      lastError = message;
+    } else if (!item || item.type === "todo_list") {
+      return;
+    } else if (item.type === "reasoning" || item.type === "agent_message") {
+      const type = item.type === "reasoning" ? "thinking" : "message";
+      if (completed) onEvent({ type, text: item.text, id: item.id });
+    } else if (item.type === "error") {
+      if (completed && item.message) onEvent({ type: "stderr", text: `${item.message}\n` });
+    } else if (item.type === "web_search" && !completed) {
+      return; // the query is only known on completion
+    } else if (!seenTools.has(item.id)) {
+      seenTools.add(item.id);
+      const detail = item.command
+        || [item.server, item.tool].filter(Boolean).join(".")
+        || item.query
+        || item.changes?.map((c) => c.path).join(", ");
+      onEvent({ type: "tool", text: detail ? `${item.type}: ${detail}` : item.type });
+    }
+  };
+}
+
 function extractSessionId(events) {
   for (const e of events) {
     if (e.type === "thread.started" && e.thread_id) return e.thread_id;
@@ -76,7 +117,7 @@ function insertResumeAfterExec(args, sessionId) {
   return out;
 }
 
-async function createSession({ command, timeout, resume }) {
+async function createSession({ command, timeout, resume, onEvent }) {
   const { command: cmd, args: baseArgs } = splitCommand(command);
 
   const resolved = which(cmd);
@@ -91,6 +132,7 @@ async function createSession({ command, timeout, resume }) {
     cmd,
     baseArgs: safeArgs,
     sessionId: resume || null,
+    onEvent,
     deadline: timeout > 0 ? Date.now() + timeout * 1000 : Infinity,
     closed: false,
   };
@@ -159,32 +201,41 @@ async function send(session, prompt) {
         // tool subprocesses inherited the pipe fd they will keep it open even
         // after codex is SIGKILL'd, so "close" may never fire.
         const stdout = extractText(events);
-        const stderr = extractThinking(events) || childStderr.trim();
+        const thinking = extractThinking(events);
+        const stderr = [childStderr.trim(), extractFailure(events)].filter(Boolean).join("\n");
         const extractedId = extractSessionId(events);
         if (extractedId) session.sessionId = extractedId;
         log.debug("codex: timeout sessionId=%s stdoutLen=%d stderrLen=%d",
           session.sessionId, stdout.length, stderr.length);
         drainAndUnref();
-        settle({ stdout, stderr: stderr || undefined, sessionId: session.sessionId, exitCode: 1, timedOut: true });
+        settle({ stdout, thinking, stderr: stderr || undefined, sessionId: session.sessionId, exitCode: 1, timedOut: true });
       }, remaining);
     }
 
+    const emit = session.onEvent && createEmitter(session.onEvent);
     const rl = readline.createInterface({ input: child.stdout });
     rl.on("line", (line) => {
       try {
-        events.push(JSON.parse(line));
+        const event = JSON.parse(line);
+        events.push(event);
+        emit?.(event);
       } catch {
         log.debug("codex: non-JSON line: %s", line.slice(0, 80));
       }
     });
 
-    child.stderr.on("data", (chunk) => { childStderr += chunk.toString(); });
+    child.stderr.on("data", (chunk) => {
+      childStderr += chunk.toString();
+      session.onEvent?.({ type: "stderr", text: chunk.toString() });
+    });
 
     child.on("close", (exitCode) => {
       if (timer) clearTimeout(timer);
 
       const stdout = extractText(events);
-      const stderr = extractThinking(events) || childStderr.trim();
+      const thinking = extractThinking(events);
+      const failure = exitCode !== 0 || timedOut ? extractFailure(events) : "";
+      const stderr = [childStderr.trim(), failure].filter(Boolean).join("\n");
       const extractedId = extractSessionId(events);
       if (extractedId) session.sessionId = extractedId;
 
@@ -193,8 +244,8 @@ async function send(session, prompt) {
           exitCode, session.sessionId, stdout.length, stderr.length, timedOut);
         settle({
           stdout,
+          thinking,
           stderr: stderr || undefined,
-          diagnostics: childStderr.trim(),
           sessionId: session.sessionId,
           exitCode: timedOut ? 1 : (exitCode || 0),
           timedOut,

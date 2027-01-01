@@ -6,7 +6,7 @@ const fs = require("fs");
 const os = require("os");
 
 // ── Mock providers ──────────────────────────────────────────────────
-const providerNames = ["claude", "codex", "copilot", "gemini", "cursor", "opencode", "agy"];
+const providerNames = ["claude", "codex", "copilot", "cursor", "opencode", "agy"];
 const mockProviders = {};
 for (const p of providerNames) {
   const pPath = path.resolve(__dirname, "..", "src", "provider", `${p}.js`);

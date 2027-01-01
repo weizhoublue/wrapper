@@ -270,8 +270,8 @@ describe("ACP - Error: detection", () => {
   it("ignores Error: lines in Copilot replies and thinking", async () => {
     const result = await runTurn("copilot", ["The log shows:\nError: disk full", "m1"]);
     assert.strictEqual(result.exitCode, 0);
-    assert.strictEqual(result.stderr, "Error: only a thought");
-    assert.strictEqual(result.diagnostics, "");
+    assert.strictEqual(result.thinking, "Error: only a thought");
+    assert.strictEqual(result.stderr, "");
   });
 
   it("detects a Copilot error chunk that follows a notice chunk", async () => {
@@ -293,13 +293,6 @@ describe("ACP - Error: detection", () => {
     const reply = await runTurn("cursor", ["The log shows:\n"], ["Error: disk full"]);
     assert.strictEqual(reply.exitCode, 0);
     const failed = await runTurn("cursor", ["partial answer"], ["  Error: ConnectError: reset"]);
-    assert.strictEqual(failed.exitCode, 1);
-  });
-
-  it("detects only a lone error chunk from Gemini", async () => {
-    const reply = await runTurn("gemini", ["The log shows:\n"], ["Error: disk full"]);
-    assert.strictEqual(reply.exitCode, 0);
-    const failed = await runTurn("gemini", ["Error: slash command failed"]);
     assert.strictEqual(failed.exitCode, 1);
   });
 });
@@ -433,6 +426,54 @@ describe("ACP - splitCommand", () => {
       command: "codex",
       args: ["--model", "gpt-5"],
     });
+  });
+});
+
+describe("ACP - live events", () => {
+  it("reports progress of the prompt but not the replayed history", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wrapper-acp-"));
+    const agent = path.join(dir, "agent.js");
+    fs.writeFileSync(agent, `
+      const write = (m) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...m }) + "\\n");
+      const update = (u) => write({ method: "session/update", params: { sessionId: "s1", update: u } });
+      const chunk = (sessionUpdate, messageId, text) =>
+        update({ sessionUpdate, messageId, content: { type: "text", text } });
+      require("readline").createInterface({ input: process.stdin }).on("line", (line) => {
+        const { id, method } = JSON.parse(line);
+        if (method === "initialize") write({ id, result: { protocolVersion: 1 } });
+        if (method === "session/load") { chunk("agent_message_chunk", "m0", "old"); write({ id, result: {} }); }
+        if (method === "session/prompt") {
+          process.stderr.write("warn\\n");
+          chunk("agent_thought_chunk", "t1", "hmm");
+          update({ sessionUpdate: "tool_call", toolCallId: "c1", title: "Run tests",
+            rawInput: { command: "npm test" } });
+          chunk("agent_message_chunk", "m1", "done");
+          chunk("agent_message_chunk", undefined, "Info: a");
+          chunk("agent_message_chunk", undefined, "Warning: b\\n");
+          setTimeout(() => write({ id, result: { stopReason: "end_turn" } }), 100);
+        }
+      });
+    `);
+
+    const events = [];
+    const session = await createSession({
+      command: `node ${agent}`, timeout: 10, resume: "s1", onEvent: (e) => events.push(e),
+    });
+    try {
+      await send(session, "hello");
+      assert.deepStrictEqual(events.filter((e) => e.type !== "stderr"), [
+        { type: "session", text: "s1" },
+        { type: "thinking", text: "hmm", id: "t1" },
+        { type: "tool", text: "Run tests: npm test" },
+        { type: "message", text: "done", id: "m1" },
+        { type: "message", text: "Info: a\n", id: undefined },
+        { type: "message", text: "Warning: b\n", id: undefined },
+      ]);
+      assert.deepStrictEqual(events.filter((e) => e.type === "stderr"), [{ type: "stderr", text: "warn\n" }]);
+    } finally {
+      await closeSession(session);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

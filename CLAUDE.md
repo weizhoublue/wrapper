@@ -22,7 +22,8 @@ One-shot CLI wrapper for AI coding agents. Spawns Claude via `@anthropic-ai/clau
 - **wrapper** (`src/main.js`): CLI entry, subcommand routing, runs retry loop, manages output
 - **cli** (`src/cli/`): `route.js` (top-level), `run.js` (`parseRunArgs`), `throttle-cmd.js` (list/delete)
 - **log** (`src/log.js`): `[wrapper][level][timestamp]` format to stderr, info/error/debug levels
-- **provider** (`src/provider/`): Each provider exports `createSession` / `send` / `closeSession` (claude, codex, copilot, gemini, cursor)
+- **stream** (`src/stream.js`): live stderr output and heartbeat (`--enable-stream`, default `true`); providers report through the `onEvent` option of `createSession`
+- **provider** (`src/provider/`): Each provider exports `createSession` / `send` / `closeSession` (claude, codex, copilot, cursor)
 
 ### CLI
 

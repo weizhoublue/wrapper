@@ -62,6 +62,7 @@ node src/main.js throttle -h     # throttle 选项
 | `-r, --retry` | 否 | 2 | 最大重试次数 |
 | `-s, --resume` | 否 | 空 | 恢复 session（与多 Agent 互斥） |
 | `-o, --timeout` | 否 | 3600 | 单次 attempt 超时；`0` 不限时 |
+| `--enable-stream` | 否 | `true` | 执行中把过程内容实时写到 stderr；`false` 时只在结束时输出 |
 | `-h, --help` | 否 | - | run 子命令帮助 |
 
 ## 输出
@@ -69,8 +70,31 @@ node src/main.js throttle -h     # throttle 选项
 | 输出 | 内容 |
 |------|------|
 | stdout | 最终成功（或最后一个失败的）Agent 的标准输出回答文本（去首尾空行、压缩连续空行） |
-| stderr | 最后一个 agent 的 `[agent] stderr:`（失败时含 `[agent] error:`）；倒数第五行为空行，倒数第四行为 `[agent session]`，倒数第三行为退出码，倒数第二行为命令名，最后一行为 Session ID。多 agent fallback 时中间失败 agent 的输出仅在 `-d` 调试日志中可见 |
+| stderr | 最后一个 agent 的 `[agent] thinking:`（有思考内容时）和 `[agent] stderr:`（失败时含 `[agent] error:`）；倒数第五行为空行，倒数第四行为 `[agent session]`，倒数第三行为退出码，倒数第二行为命令名，最后一行为 Session ID。多 agent fallback 时中间失败 agent 的输出仅在 `-d` 调试日志中可见 |
 | exit code | 0 = 成功，200 = 正则不匹配，201 = 空输出，202 = 异常，203 = 超时，204 = 命令未找到，205 = 排除正则匹配 |
+
+### 实时输出（`--enable-stream`，默认开启）
+
+agent 执行过程中，wrapper 把收到的过程内容实时写到 stderr。stdout 仍然只在结束时一次性输出最终回答。
+
+```
+[copilot] attempt 1/2
+[copilot] session: <session-id>
+[copilot] thinking:
+xxxxx
+[copilot] tool: npm test
+[copilot] message:
+xxxxx
+[copilot] still running (60s without output)
+```
+
+- `copilot`、`cursor`、`codex`、`opencode` 支持过程内容。具体粒度由各 CLI 决定，见 `providers.md`
+- `claude`、`agy` 没有过程内容，只有 `attempt` 行和心跳，结束时照常输出
+- 超过 60 秒没有任何输出时，打印一行 `still running`
+- 已经实时输出过的 `thinking` / `stderr` 内容，结束时不再重复。`[agent] error:` 和 `[agent session]` 不变
+- `message` 是 agent 的回复过程，终端同时显示 stdout 和 stderr 时，最终回答会出现两次
+- 重试和 fallback 前各 agent 的过程内容也会出现在 stderr 中
+- `--enable-stream false` 关闭实时输出和心跳，输出方式与旧版本一致
 
 ## 使用例子
 
@@ -99,9 +123,6 @@ node src/main.js -t claude -c 'claude-free-remote' -s ${session} "继续上次�
 # Copilot（内部使用 ACP session/load 协议）
 node src/main.js -t copilot -s ${session} "继续上次对话"
 
-# Gemini（内部使用 ACP session/load 协议）
-node src/main.js -t gemini -s ${session} "继续上次对话"
-
 # Cursor（内部使用 ACP session/load 协议）
 node src/main.js -t cursor -s ${session} "继续上次对话"
 ```
@@ -116,18 +137,21 @@ node src/main.js run "运行测试" -e "PASS" -r 3
 
 ### 失败原因输出（`[agent] error:`）
 
-结构化 stderr 固定分段，便于区分 agent 输出与 wrapper 提示：
+结束时的 stderr 固定分段，便于区分 agent 输出与 wrapper 提示（`thinking` / `stderr` 段在内容已实时输出时省略）：
 
 ```
-[cursor] stdout:
-Hello!
+[cursor] thinking:
+xxxxx
+
 [cursor] stderr:
 xxxxx
+
 [cursor] error:
 all 3 attempts exhausted: regex /bad/ not matched
 ```
 
-- `stdout` / `stderr` 段仅含 agent 原始输出（无内容时仍保留标签行）
+- `thinking` 段仅含模型思考内容（没有时整段省略）
+- `stderr` 段仅含子进程 stderr 或错误事件（无内容时仍保留标签行）
 - `error` 段仅含 wrapper 判定原因（无需 `-d`）
 
 ### 调试
@@ -146,7 +170,6 @@ node src/main.js run "hello" -d
 | `claude` | `claude --dangerously-skip-permissions --permission-mode=bypassPermissions` |
 | `codex` | `codex exec --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check` |
 | `copilot` | `copilot --acp --allow-all-tools --allow-all-paths --allow-all-urls --no-ask-user` |
-| `gemini` | `gemini --acp --approval-mode=yolo --skip-trust` |
 | `cursor` | `agent --yolo --approve-mcps acp` |
 | `opencode` | `opencode run --standalone --auto --format json` |
 
