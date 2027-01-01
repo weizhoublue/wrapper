@@ -7,6 +7,8 @@ const log = require("../log");
 const { LimitMsg } = require("../limit-msg");
 const { splitCommand } = require("../command");
 
+const CANCEL_GRACE_MS = 5000;
+
 const AUTH_PATTERNS = [
   /unauthorized/i,
   /not authenticated/i,
@@ -137,30 +139,51 @@ function extractText(notifications, response) {
   return parts.join("");
 }
 
-function escapeRegex(text) {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+/**
+ * Pick the message chunks that can report a failure. Model replies may contain
+ * "Error:" lines too, and each agent marks its own failures differently.
+ */
+function extractErrorText(provider, notifications) {
+  const chunks = notifications
+    .map((n) => n.params?.update)
+    .filter((u) => u?.sessionUpdate === "agent_message_chunk" && u.content?.type === "text");
+
+  // Copilot: model replies carry a messageId, failures do not.
+  if (provider === "copilot") {
+    return chunks.filter((u) => !u.messageId).map((u) => u.content.text).join("\n");
+  }
+  // Cursor: a failed prompt ends with a separate chunk indented by two spaces.
+  if (provider === "cursor") {
+    const last = chunks.at(-1)?.content.text || "";
+    return last.startsWith("  Error: ") ? last : "";
+  }
+  // Gemini: model failures reject the prompt. Only a failed slash command
+  // answers with an "Error:" chunk, and it is the only chunk of the turn.
+  return chunks.length === 1 ? chunks[0].content.text : "";
 }
 
 /** Map ACP prompt result to a process exit code for wrapper / CI. */
-function inferAcpExitCode(provider, response, stdout, stderr, childStderr) {
+function inferAcpExitCode(provider, response, stdout, childStderr, errorText = stdout) {
   const stopReason = response?.stopReason;
   if (stopReason && stopReason !== "end_turn") {
     return 1;
   }
 
   const out = (stdout || "").trim();
-  const errCombined = [stderr, childStderr].filter(Boolean).join("\n").trim();
+  const errOut = (childStderr || "").trim();
 
-  if (/^Error:/m.test(out) || /^Error:/m.test(errCombined)) {
+  if (/^Error:/m.test((errorText || "").trim()) || /^Error:/m.test(errOut)) {
     return 1;
   }
 
   const pattern = LimitMsg[provider];
   if (pattern) {
-    const re = new RegExp(`^${escapeRegex(pattern)}`, "i");
-    const afterError = out.replace(/^Error:\s*/i, "");
-    if (afterError && re.test(afterError)) return 1;
-    if (errCombined && re.test(errCombined)) return 1;
+    const re = new RegExp(`^(?:${pattern})`, "i");
+    // Copilot's error text holds one notice per line and no model reply.
+    const isCopilot = provider === "copilot";
+    const replyRe = new RegExp(`^(?:Error:\\s*)?(?:${pattern})`, isCopilot ? "im" : "i");
+    if (replyRe.test(isCopilot ? (errorText || "").trim() : out)) return 1;
+    if (errOut && re.test(errOut)) return 1;
   }
 
   return 0;
@@ -168,6 +191,7 @@ function inferAcpExitCode(provider, response, stdout, stderr, childStderr) {
 
 function extractThinking(notifications, response) {
   const parts = [];
+  let lastMessageId;
 
   for (const n of notifications) {
     if (n.type !== "session_update") continue;
@@ -175,8 +199,11 @@ function extractThinking(notifications, response) {
     if (!update) continue;
 
     if (update.sessionUpdate === "agent_thought_chunk") {
-      const c = update.content;
-      if (c?.thought) parts.push(c.thought);
+      const text = update.content?.text || update.content?.thought;
+      if (!text) continue;
+      if (parts.length && update.messageId !== lastMessageId) parts.push("\n");
+      parts.push(text);
+      lastMessageId = update.messageId;
     }
   }
 
@@ -273,6 +300,7 @@ async function createSession({ command, timeout, resume, provider = "copilot" })
       client,
       sessionId,
       provider,
+      command,
       cmd,
       args,
       childStderr: () => childStderr,
@@ -297,8 +325,58 @@ async function createSession({ command, timeout, resume, provider = "copilot" })
   }
 }
 
+function collectOutput(session, response) {
+  const stdout = extractText(session.client.notifications, response);
+  const thinking = extractThinking(session.client.notifications, response);
+  // diagnostics is stderr without thinking, so quota detection ignores model text.
+  const diagnostics = session.childStderr();
+  const stderr = [thinking, diagnostics].filter(Boolean).join("\n");
+  return { stdout, stderr, diagnostics };
+}
+
+// Replace a killed agent process with a new one that loads the same session.
+async function reconnect(session) {
+  const { command, provider, sessionId, deadline } = session;
+  const timeout = deadline === Infinity ? 0 : Math.max(0.001, (deadline - Date.now()) / 1000);
+  log.debug("acp: reconnecting session id=%s", sessionId);
+  const fresh = await createSession({ command, provider, timeout, resume: sessionId });
+  Object.assign(session, fresh, { deadline, broken: false });
+}
+
+/**
+ * Cancel the in-flight turn so the next attempt can reuse the connection.
+ * An agent that does not respond is killed and replaced on the next send.
+ */
+async function cancelPrompt(session, responsePromise) {
+  try {
+    await withDeadline(
+      Promise.all([
+        session.connection.cancel({ sessionId: session.sessionId }),
+        responsePromise,
+      ]),
+      Date.now() + CANCEL_GRACE_MS,
+    );
+    log.debug("acp: prompt cancelled");
+  } catch (err) {
+    log.debug("acp: cancel failed (%s) - killing child process", err.message);
+    session.broken = true;
+    terminateChild(session.child);
+    const { child } = session;
+    setTimeout(() => { try { child.kill("SIGKILL"); } catch {} }, 2000).unref();
+  }
+}
+
 async function send(session, prompt) {
   if (session.closed) throw new Error("session closed");
+
+  if (session.broken) {
+    try {
+      await reconnect(session);
+    } catch (err) {
+      if (!/^(acp request timed out|deadline exceeded)/.test(err.message)) throw err;
+      return { stdout: "", stderr: session.childStderr(), sessionId: session.sessionId, exitCode: 1, timedOut: true };
+    }
+  }
 
   session.client.notifications.length = 0;
 
@@ -312,8 +390,9 @@ async function send(session, prompt) {
     return { stdout: "", stderr: session.childStderr(), sessionId: session.sessionId, exitCode: 1, timedOut: true };
   }
 
+  let responsePromise;
   try {
-    const responsePromise = session.connection.prompt({
+    responsePromise = session.connection.prompt({
       sessionId: session.sessionId,
       prompt: [{ type: "text", text: prompt }],
     });
@@ -335,12 +414,11 @@ async function send(session, prompt) {
       response = await responsePromise;
     }
 
-    const stdout = extractText(session.client.notifications, response);
-    const stderr = extractThinking(session.client.notifications, response);
-    const childStderrText = session.childStderr();
+    const { stdout, stderr, diagnostics } = collectOutput(session, response);
 
     let exitCode = inferAcpExitCode(
-      session.provider, response, stdout, stderr, childStderrText,
+      session.provider, response, stdout, session.childStderr(),
+      extractErrorText(session.provider, session.client.notifications),
     );
     const childCode = session.childExitCode?.();
     if (childCode !== null && childCode !== 0) {
@@ -350,21 +428,14 @@ async function send(session, prompt) {
     log.debug("acp: stopReason=%s exitCode=%d stdoutLen=%d",
       response.stopReason, exitCode, stdout.length);
 
-    return {
-      stdout,
-      stderr: stderr || childStderrText,
-      sessionId: session.sessionId,
-      exitCode,
-    };
+    return { stdout, stderr, diagnostics, sessionId: session.sessionId, exitCode };
   } catch (err) {
     if (err.message === "timeout") {
-      log.debug("acp: timeout - killing child process");
-      // The pending responsePromise cannot be cancelled; kill the child so the
-      // process does not linger and so any retry fails fast on a broken pipe
-      // rather than sending a second concurrent prompt on the same connection.
-      terminateChild(session.child);
-      setTimeout(() => { try { session.child.kill("SIGKILL"); } catch {} }, 2000).unref();
-      return { stdout: "", stderr: session.childStderr(), sessionId: session.sessionId, exitCode: 1, timedOut: true };
+      log.debug("acp: timeout - cancelling prompt");
+      // Snapshot first: agents may emit a "cancelled" notice while cancelling.
+      const partial = collectOutput(session);
+      await cancelPrompt(session, responsePromise);
+      return { ...partial, sessionId: session.sessionId, exitCode: 1, timedOut: true };
     }
     throw wrapAcpError(session.provider, err, session.childStderr());
   }

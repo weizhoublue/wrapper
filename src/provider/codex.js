@@ -194,6 +194,7 @@ async function send(session, prompt) {
         settle({
           stdout,
           stderr: stderr || undefined,
+          diagnostics: childStderr.trim(),
           sessionId: session.sessionId,
           exitCode: timedOut ? 1 : (exitCode || 0),
           timedOut,

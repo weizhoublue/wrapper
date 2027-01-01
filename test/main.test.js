@@ -1,5 +1,9 @@
 const { describe, it } = require("node:test");
 const assert = require("node:assert");
+const { execFile } = require("child_process");
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
 
 const { isOutputEmpty, canRetry, buildStderrOutput, collapseBlankLines, retryReason, LimitMsg, isQuotaExceeded, quotaReasonBrief, EXIT_OK, EXIT_REGEX_MISMATCH, EXIT_EMPTY_OUTPUT, EXIT_PROVIDER_ERROR, EXIT_TIMEOUT, EXIT_EXCLUDE_MATCH, EXIT_QUOTA_EXCEEDED } = require("../src/main");
 
@@ -114,6 +118,19 @@ describe("isQuotaExceeded", () => {
     );
   });
 
+  it("matches current copilot credit and limit messages", () => {
+    for (const text of [
+      "You've run out of your AI credits",
+      "You've run out of your included AI credits for the month.",
+      "You've reached your additional usage limit",
+      "You've reached your weekly rate limit",
+      "You've hit your session rate limit",
+    ]) {
+      assert.strictEqual(isQuotaExceeded("copilot", text, ""), true, text);
+    }
+    assert.strictEqual(isQuotaExceeded("copilot", "You've hit your rate limit", ""), false);
+  });
+
   it("returns false for agents with empty LimitMsg", () => {
     for (const type of ["cursor", "agy"]) {
       assert.strictEqual(
@@ -221,5 +238,45 @@ describe("buildStderrOutput", () => {
     }, 0);
     assert.ok(!result.includes("[copilot]"));
     assert.ok(result.includes("cdx-err"));
+  });
+});
+
+describe("timeout retry e2e - fake ACP copilot", () => {
+  it("retries on the same session after cancel and exits 0", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wrapper-retry-e2e-"));
+    // Hangs on the first prompt until cancelled, then answers the second one.
+    fs.writeFileSync(path.join(dir, "copilot"), `#!/usr/bin/env node
+      let prompts = 0, hung;
+      const write = (m) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...m }) + "\\n");
+      const say = (sessionId, text) => write({ method: "session/update", params: { sessionId, update: {
+        sessionUpdate: "agent_message_chunk", messageId: "m" + prompts, content: { type: "text", text } } } });
+      require("readline").createInterface({ input: process.stdin }).on("line", (line) => {
+        const { id, method, params } = JSON.parse(line);
+        if (method === "initialize") write({ id, result: { protocolVersion: 1 } });
+        if (method === "session/new") write({ id, result: { sessionId: "s1" } });
+        if (method === "session/cancel") write({ id: hung, result: { stopReason: "cancelled" } });
+        if (method !== "session/prompt") return;
+        prompts++;
+        if (prompts === 1) { hung = id; say(params.sessionId, "partial"); return; }
+        say(params.sessionId, "done");
+        write({ id, result: { stopReason: "end_turn" } });
+      });
+    `);
+    fs.chmodSync(path.join(dir, "copilot"), 0o755);
+
+    try {
+      const result = await new Promise((resolve) => {
+        execFile(process.execPath,
+          [path.join(__dirname, "..", "src", "main.js"), "run", "-t", "copilot", "-o", "1", "-r", "2", "hello"],
+          { env: { ...process.env, PATH: `${dir}${path.delimiter}${process.env.PATH}`, WRAPPER_CONFIG_DIR: dir } },
+          (err, stdout, stderr) => resolve({ code: err ? err.code : 0, stdout, stderr }));
+      });
+
+      assert.strictEqual(result.code, EXIT_OK, result.stderr);
+      assert.strictEqual(result.stdout.trim(), "done");
+      assert.strictEqual(result.stderr.trim().split("\n").pop(), "s1");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -19,7 +19,7 @@ require.cache[sdkPath] = {
 const claudePath = require.resolve("../../src/provider/claude");
 delete require.cache[claudePath];
 
-const { createSession, closeSession, extractText, extractThinking, extractSessionId, splitCommand, isRootUser, removePermissionFlags, ensureFlags } = require("../../src/provider/claude");
+const { createSession, send, closeSession, extractText, extractThinking, extractSessionId, splitCommand, isRootUser, removePermissionFlags, ensureFlags } = require("../../src/provider/claude");
 
 describe("Claude provider - extractText", () => {
   it("extracts text from assistant messages", () => {
@@ -274,6 +274,24 @@ describe("Claude provider - createSession", () => {
       assert.strictEqual(queryOptionsUsed.allowDangerouslySkipPermissions, undefined);
     } finally {
       process.getuid = origGetuid;
+    }
+  });
+});
+
+describe("Claude provider - send", () => {
+  it("keeps thinking out of diagnostics", async () => {
+    const session = await createSession({ command: "node", timeout: 10 });
+    session.input.push = () => session.events.push(
+      { type: "assistant", message: { content: [{ type: "thinking", thinking: "FreeUsageLimitError" }] } },
+      { type: "result", subtype: "error_during_execution" },
+    );
+
+    try {
+      const result = await send(session, "prompt");
+      assert.strictEqual(result.stderr, "FreeUsageLimitError");
+      assert.strictEqual(result.diagnostics, "");
+    } finally {
+      await closeSession(session);
     }
   });
 });

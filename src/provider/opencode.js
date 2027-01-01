@@ -1,4 +1,5 @@
 const { spawn } = require("child_process");
+const crypto = require("crypto");
 const readline = require("readline");
 const log = require("../log");
 const { splitCommand } = require("../command");
@@ -30,6 +31,23 @@ function extractErrors(events) {
     }
   }
   return parts.join("\n");
+}
+
+function extractThinking(events) {
+  const parts = [];
+  for (const e of events) {
+    if (e.type === "reasoning" && e.part?.text) {
+      parts.push(e.part.text);
+    }
+  }
+  return parts.join("\n");
+}
+
+// diagnostics is stderr without thinking, so quota detection ignores model text.
+function buildStderr(events, childStderr) {
+  const diagnostics = extractErrors(events) || childStderr.trim();
+  const stderr = [extractThinking(events), diagnostics].filter(Boolean).join("\n");
+  return { stderr, diagnostics };
 }
 
 function extractSessionId(events) {
@@ -75,6 +93,11 @@ function ensureFlags(args, resume) {
     }
   }
 
+  // Without it, run --format json emits no reasoning events.
+  if (findFlag(out, "--thinking", "--no-thinking") === -1) {
+    out.push("--thinking");
+  }
+
   // Use a private server instead of a running background service, so the
   // server reads our env/config, matches the client version and exits with the run.
   // opencode rejects --standalone combined with --server.
@@ -100,10 +123,19 @@ async function createSession({ command, timeout, resume }) {
   const safeArgs = ensureFlags(baseArgs, resume);
   log.debug("opencode: resolved=%s baseArgs=%j safeArgs=%j", resolved, baseArgs, safeArgs);
 
+  // A run killed before its first event reports no session id, so choose one
+  // up front to let -r retries continue the same session. It becomes sessionId
+  // only on timeout, so a run that fails to start reports no session.
+  let presetSessionId = null;
+  if (!resume && findFlag(safeArgs, "--session", "-s", "--continue", "-c") === -1) {
+    presetSessionId = `ses_${crypto.randomBytes(13).toString("hex")}`;
+  }
+
   return {
     cmd,
     baseArgs: safeArgs,
     sessionId: resume || null,
+    presetSessionId,
     deadline: timeout > 0 ? Date.now() + timeout * 1000 : Infinity,
     closed: false,
   };
@@ -113,8 +145,9 @@ async function send(session, prompt) {
   if (session.closed) throw new Error("session closed");
 
   const args = [...session.baseArgs];
-  if (session.sessionId && findFlag(args, "--session", "-s") === -1) {
-    args.push("--session", session.sessionId);
+  const targetId = session.sessionId || session.presetSessionId;
+  if (targetId && findFlag(args, "--session", "-s") === -1) {
+    args.push("--session", targetId);
   }
   args.push(prompt);
 
@@ -162,7 +195,8 @@ async function send(session, prompt) {
         try { child.stdout.destroy(); } catch {}
         try { child.stderr.destroy(); } catch {}
         try { child.unref(); } catch {}
-        settle({ stdout: "", stderr: "", sessionId: session.sessionId, exitCode: 1, timedOut: true });
+        session.sessionId = targetId;
+        settle({ stdout: "", stderr: "", sessionId: targetId, exitCode: 1, timedOut: true });
         return;
       }
       timer = setTimeout(() => {
@@ -172,14 +206,13 @@ async function send(session, prompt) {
         // tool subprocesses inherited the pipe fd they will keep it open even
         // after opencode is SIGKILL'd, so "close" may never fire.
         const stdout = extractText(events);
-        const errors = extractErrors(events);
-        const stderr = errors || childStderr.trim();
-        const sessionId = extractSessionId(events) || session.sessionId;
+        const { stderr, diagnostics } = buildStderr(events, childStderr);
+        const sessionId = extractSessionId(events) || targetId;
         session.sessionId = sessionId;
         log.debug("opencode: timeout sessionId=%s stdoutLen=%d stderrLen=%d",
           sessionId, stdout.length, stderr.length);
         drainAndUnref();
-        settle({ stdout, stderr: stderr || undefined, sessionId, exitCode: 1, timedOut: true });
+        settle({ stdout, stderr: stderr || undefined, diagnostics, sessionId, exitCode: 1, timedOut: true });
       }, remaining);
     }
 
@@ -198,8 +231,7 @@ async function send(session, prompt) {
       if (timer) clearTimeout(timer);
 
       const stdout = extractText(events);
-      const errors = extractErrors(events);
-      const stderr = errors || childStderr.trim();
+      const { stderr, diagnostics } = buildStderr(events, childStderr);
       const sessionId = extractSessionId(events) || session.sessionId;
       session.sessionId = sessionId;
 
@@ -209,6 +241,7 @@ async function send(session, prompt) {
       settle({
         stdout,
         stderr: stderr || undefined,
+        diagnostics,
         sessionId,
         exitCode: inferExitCode(events, exitCode, timedOut),
         timedOut,
@@ -245,6 +278,7 @@ module.exports = {
   ensureFlags,
   extractText,
   extractErrors,
+  extractThinking,
   extractSessionId,
   inferExitCode,
   splitCommand,

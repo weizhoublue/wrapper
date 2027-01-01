@@ -33,53 +33,62 @@ describe("opencode ensureFlags", () => {
   it("inserts run and required flags for bare args", () => {
     assert.deepStrictEqual(
       ensureFlags([]),
-      ["run", "--format", "json", "--auto", "--standalone"],
+      ["run", "--format", "json", "--auto", "--thinking", "--standalone"],
     );
   });
 
   it("preserves existing run subcommand", () => {
     assert.deepStrictEqual(
       ensureFlags(["run"]),
-      ["run", "--format", "json", "--auto", "--standalone"],
+      ["run", "--format", "json", "--auto", "--thinking", "--standalone"],
     );
   });
 
   it("forces --format json", () => {
     assert.deepStrictEqual(
       ensureFlags(["run", "--format", "text"]),
-      ["run", "--format", "json", "--auto", "--standalone"],
+      ["run", "--format", "json", "--auto", "--thinking", "--standalone"],
     );
+  });
+
+  it("does not add --thinking when the command already decides it", () => {
+    for (const flag of ["--thinking", "--no-thinking"]) {
+      assert.deepStrictEqual(
+        ensureFlags(["run", flag]),
+        ["run", "--format", "json", flag, "--auto", "--standalone"],
+      );
+    }
   });
 
   it("does not add --standalone when --server is given", () => {
     assert.deepStrictEqual(
       ensureFlags(["run", "--server", "http://127.0.0.1:4096"]),
-      ["run", "--format", "json", "--server", "http://127.0.0.1:4096", "--auto"],
+      ["run", "--format", "json", "--server", "http://127.0.0.1:4096", "--auto", "--thinking"],
     );
   });
 
   it("recognizes --server=<url> and --standalone=<value> forms", () => {
     assert.deepStrictEqual(
       ensureFlags(["run", "--server=http://127.0.0.1:4096"]),
-      ["run", "--format", "json", "--server=http://127.0.0.1:4096", "--auto"],
+      ["run", "--format", "json", "--server=http://127.0.0.1:4096", "--auto", "--thinking"],
     );
     assert.deepStrictEqual(
       ensureFlags(["run", "--standalone=true"]),
-      ["run", "--format", "json", "--standalone=true", "--auto"],
+      ["run", "--format", "json", "--standalone=true", "--auto", "--thinking"],
     );
   });
 
   it("does not repeat --format, --auto or --session given as --flag=value or -s", () => {
     assert.deepStrictEqual(
       ensureFlags(["run", "--format=default", "--auto=true", "-s", "ses_user"], "ses_resume"),
-      ["run", "--format=json", "--auto=true", "-s", "ses_user", "--standalone"],
+      ["run", "--format=json", "--auto=true", "-s", "ses_user", "--thinking", "--standalone"],
     );
   });
 
   it("adds --session when resume is provided", () => {
     assert.deepStrictEqual(
       ensureFlags(["run"], "ses_abc123"),
-      ["run", "--format", "json", "--auto", "--standalone", "--session", "ses_abc123"],
+      ["run", "--format", "json", "--auto", "--thinking", "--standalone", "--session", "ses_abc123"],
     );
   });
 });
@@ -234,7 +243,92 @@ describe("opencode send - v2 quota error", () => {
   });
 });
 
+describe("opencode send - reasoning", () => {
+  it("puts reasoning events on stderr, not stdout", async () => {
+    mockSpawnFn = () => {
+      const child = new EventEmitter();
+      const events = [
+        { type: "reasoning", sessionID: "ses_r", part: { text: "thinking" } },
+        { type: "text", sessionID: "ses_r", part: { text: "answer" } },
+      ];
+      child.stdout = Readable.from(events.map((e) => JSON.stringify(e) + "\n"));
+      child.stdout.on("end", () => setImmediate(() => child.emit("close", 0)));
+      child.stderr = new EventEmitter();
+      child.unref = () => {};
+      child.kill = () => {};
+      return child;
+    };
+
+    const session = await createSession({ command: "node", timeout: 10 });
+    try {
+      const result = await send(session, "test prompt");
+      assert.strictEqual(result.stdout, "answer");
+      assert.strictEqual(result.stderr, "thinking");
+      assert.strictEqual(result.diagnostics, "");
+    } finally {
+      mockSpawnFn = null;
+      await closeSession(session);
+    }
+  });
+});
+
 describe("opencode send - session flag", () => {
+  it("reuses a preset session id after a timeout without any event", async () => {
+    const spawned = [];
+    mockSpawnFn = (cmd, args) => {
+      spawned.push(args);
+      const child = new EventEmitter();
+      child.stdout = new Readable({ read() {} });
+      child.stderr = new EventEmitter();
+      child.unref = () => {};
+      child.kill = () => {};
+      return child;
+    };
+
+    const session = await createSession({ command: "node", timeout: 10 });
+    try {
+      session.deadline = Date.now() + 50;
+      const first = await send(session, "test prompt");
+      session.deadline = Date.now() + 50;
+      await send(session, "test prompt");
+
+      assert.match(first.sessionId, /^ses_[0-9a-f]+$/);
+      for (const args of spawned) {
+        assert.strictEqual(args[args.indexOf("--session") + 1], first.sessionId);
+      }
+    } finally {
+      mockSpawnFn = null;
+      await closeSession(session);
+    }
+  });
+
+  it("does not preset a session id for --continue", async () => {
+    const session = await createSession({ command: "node run --continue", timeout: 10 });
+    assert.strictEqual(session.presetSessionId, null);
+  });
+
+  it("reports no session id when the run fails before any event", async () => {
+    mockSpawnFn = () => {
+      const child = new EventEmitter();
+      child.stdout = Readable.from([]);
+      child.stdout.on("end", () => setImmediate(() => child.emit("close", 1)));
+      child.stderr = new EventEmitter();
+      child.unref = () => {};
+      child.kill = () => {};
+      return child;
+    };
+
+    const session = await createSession({ command: "node", timeout: 10 });
+    try {
+      const result = await send(session, "test prompt");
+      assert.strictEqual(result.sessionId, null);
+      assert.strictEqual(session.sessionId, null);
+    } finally {
+      mockSpawnFn = null;
+      await closeSession(session);
+    }
+  });
+
   it("does not add --session when the command already has -s", async () => {
     let spawnedArgs = null;
     mockSpawnFn = (cmd, args) => {
@@ -312,8 +406,11 @@ describe("opencode e2e - fake v2 binary", () => {
       });
 
       assert.strictEqual(result.code, 206, result.stderr);
-      assert.deepStrictEqual(fs.readFileSync(argsFile, "utf8").trimEnd().split("\n"),
-        ["run", "--standalone", "--auto", "--format", "json", "say hi"]);
+      const argv = fs.readFileSync(argsFile, "utf8").trimEnd().split("\n");
+      const presetId = argv[argv.indexOf("--session") + 1];
+      assert.match(presetId, /^ses_/);
+      assert.deepStrictEqual(argv,
+        ["run", "--standalone", "--auto", "--format", "json", "--thinking", "--session", presetId, "say hi"]);
       assert.strictEqual(lastLine(result.stderr), "ses_fake");
       const records = JSON.parse(fs.readFileSync(path.join(tmpDir, "throttle.json"), "utf8"));
       assert.strictEqual(records.length, 1);

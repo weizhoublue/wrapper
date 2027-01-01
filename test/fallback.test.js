@@ -461,7 +461,7 @@ describe("multi-agent fallback E2E", () => {
 
     assert.strictEqual(exitCode, EXIT_QUOTA_EXCEEDED);
     assert.ok(stderrData.includes("[copilot] error:"));
-    assert.ok(stderrData.includes("quota exceeded: /You have exceeded your monthly quota/i matched"));
+    assert.ok(stderrData.includes("quota exceeded: /You have exceeded your monthly quota|"));
   });
 
   it("does not treat quota text as quota when exit code is 0", async () => {
@@ -475,6 +475,21 @@ describe("multi-agent fallback E2E", () => {
     await runMain(["run", "-t", "copilot", "hello"]);
 
     assert.strictEqual(exitCode, 0);
+    assert.ok(!stderrData.includes("quota exceeded"));
+  });
+
+  it("checks diagnostics instead of stderr for quota text", async () => {
+    mockProviders.codex.sendMock = () => ({
+      stdout: "",
+      stderr: "thinking about: hit your usage limit",
+      diagnostics: "",
+      sessionId: "codex-session",
+      exitCode: 1,
+    });
+
+    await runMain(["run", "-t", "codex", "hello"]);
+
+    assert.strictEqual(exitCode, 1);
     assert.ok(!stderrData.includes("quota exceeded"));
   });
 

@@ -208,7 +208,8 @@ async function send(session, prompt) {
         const exitCode = session.events[i].subtype === "success" ? 0 : 1;
         log.debug("claude provider: exitCode=%d sessionId=%s stdoutLen=%d stderrLen=%d",
           exitCode, session.sessionId, stdout.length, stderr.length);
-        return { stdout, stderr, sessionId: session.sessionId, exitCode };
+        // stderr is thinking only, which quota detection must not read.
+        return { stdout, stderr, diagnostics: "", sessionId: session.sessionId, exitCode };
       }
     }
 

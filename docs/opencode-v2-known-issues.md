@@ -1,6 +1,6 @@
 # OpenCode v2 适配后的已知缺陷
 
-wrapper 已适配 OpenCode v2（验证版本 v2.3.2）：解析 v2 的 error 事件、按 `provider.*` 类型识别 quota、注入 `--auto` 与 `--standalone`。以下问题源于 OpenCode v2 自身行为，wrapper 无法彻底解决。
+wrapper 已适配 OpenCode v2（验证版本 v2.3.2）：解析 v2 的 error 事件、按 `provider.*` 类型识别 quota、注入 `--auto`、`--thinking` 与 `--standalone`。以下问题源于 OpenCode v2 自身行为，wrapper 无法彻底解决。
 
 源码位置均相对 OpenCode 仓库 `packages/`。
 
@@ -52,6 +52,7 @@ wrapper run -t opencode -o 120 "写一份完整的设计文档"
 
 ## 5. `-s` 的语义变化
 
+- 超时重试沿用同一 session id，但 OpenCode 是否保存了被中断那次的历史取决于超时时机（实测 3 秒超时不保存，8 秒保存）。已保存时，续跑会继续完成被中断的任务，其中的命令可能重复执行。
 - id 不存在时，OpenCode 用该 id 新建空 session，不报错；模型看不到预期的上下文。可选缓解（未实现）：调用前用 `opencode session export <id>` 检查 session 是否存在。
 - 恢复已有 session 时，在该 session 原来的目录中运行，而不是 wrapper 当前目录，且无法覆盖（`cli/src/session-target.ts`）。
 
