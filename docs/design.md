@@ -2,7 +2,7 @@
 
 ## 目标
 
-一次性 CLI 包装器，调用 AI coding agent 执行用户 prompt 并退出。输出干净：stdout = 回答，stderr = 思考过程 + session ID。
+一次性 CLI 包装器，调用 AI coding agent 执行用户 prompt 并退出。输出干净：stdout = 回答，stderr = 思考过程 + 诊断输出 + session ID。
 
 ## 参考
 
@@ -21,7 +21,7 @@ wrapper (main.js)                 Claude Agent SDK               Claude CLI
      |   input.push(message)        |-- write message to pipe ---->|
      |   poll events for result     |<-- stream events ------------|
      |   extract text/thinking      |                              |
-     |<-- {stdout, stderr, id} -----|                              |
+     |<-- {stdout, thinking, id} ---|                              |
      |                              |                              |
      |-- send(session, prompt) --->|  (retry, same session)       |
      |   ...                        |                              |
@@ -54,6 +54,7 @@ wrapper throttle [-l | -d <id>]
 | `-r, --retry` | 否 | 2 | 最大重试次数 |
 | `-s, --resume` | 否 | 空 | 恢复 session（与多 Agent 互斥） |
 | `-o, --timeout` | 否 | 3600 | 单次 attempt 超时秒数；`0` 不限时 |
+| `--enable-stream` | 否 | `true` | 执行中实时写 stderr，见“实时输出” |
 | `-h, --help` | 否 | - | run 子命令帮助 |
 
 `throttle` 子命令：`-l` 列表、`-d <id>` 按 1-based 编号删除（见 `docs/throttle.md`）。
@@ -63,8 +64,19 @@ wrapper throttle [-l | -d <id>]
 | 输出 | 成功 | 失败 |
 |------|------|------|
 | stdout | 最终成功（或最后一个失败的）Agent 的回答文本（去首尾空行、压缩连续空行） | 最后一个失败 Agent 的回答文本 |
-| stderr | 最后一个 Agent 的 `[agent] stderr:`（失败时另附 `[agent] error:`），倒数第五行为空行，倒数第四行为 `[agent session]`，倒数第三行为退出码，倒数第二行为命令名，最后一行为会话 ID | 同上（最后一个失败 Agent） |
+| stderr | 最后一个 Agent 的 `[agent] thinking:`（有思考内容时）和 `[agent] stderr:`（失败时另附 `[agent] error:`），倒数第五行为空行，倒数第四行为 `[agent session]`，倒数第三行为退出码，倒数第二行为命令名，最后一行为会话 ID | 同上（最后一个失败 Agent） |
 | exit code | 最终成功 Agent 的退出码（通常为 0） | 最后一个 Agent 的退出码或重试耗尽退出码（200-206） |
+
+### 实时输出
+
+`--enable-stream`（默认 `true`）开启时，`main.js` 为每个 agent 创建一个 `createStream()`（`src/stream.js`），并把它的 `emit` 作为 `onEvent` 传给 `createSession`。
+
+- provider 发出的事件是 `{ type, text, id }`，`type` 为 `session` / `thinking` / `message` / `tool` / `stderr`
+- 实时输出只写 stderr。stdout、quota 检测、`-e` / `-x`、退出码仍基于 `send()` 返回的收集结果
+- `tool` 事件只打印一行摘要（最长 200 字符），不打印返回值
+- 超过 60 秒没有写出任何内容时打印 `still running`，attempt 结束即停止
+- 有内容实时输出过时，结束块省略 `thinking` / `stderr` 段
+- agent 结束后 stream 关闭，之后到达的事件丢弃，保证 `[agent session]` 在 stderr 末尾
 
 ### 退出码
 
@@ -86,10 +98,10 @@ wrapper throttle [-l | -d <id>]
 ### 接口
 
 ```javascript
-createSession({ command, timeout, resume }) → session
-send(session, prompt) → { stdout, stderr, sessionId, exitCode }
+createSession({ command, timeout, resume, onEvent }) → session
+send(session, prompt) → { stdout, thinking, stderr, sessionId, exitCode }
 closeSession(session)
-run({ command, prompt, timeout }) → { stdout, stderr, sessionId, exitCode }  // 便捷方法
+run({ command, prompt, timeout }) → { stdout, thinking, stderr, sessionId, exitCode }  // 便捷方法
 ```
 
 ### Claude 实现
@@ -108,11 +120,10 @@ run({ command, prompt, timeout }) → { stdout, stderr, sessionId, exitCode }  /
 | Codex | `codex exec resume <id>` 子命令 | `codex exec resume <id> --json ...` |
 | Claude | `--resume <id>` CLI flag | `claude ... --resume <id>` |
 | Copilot | ACP `session/load` 协议方法 | `connection.loadSession({ sessionId, cwd })` |
-| Gemini | ACP `session/load` 协议方法 | `connection.loadSession({ sessionId, cwd })` |
 | Cursor | ACP `session/load` 协议方法 | `agent --yolo --approve-mcps acp` + `connection.loadSession({ sessionId, cwd })` |
 | OpenCode | `--session <id>` CLI flag | `opencode run --session <id> --format json ...` |
 
-Copilot / Gemini / Cursor 不使用 `--resume` CLI flag（该 flag 仅在交互模式下有效，与 ACP 不兼容）。在 ACP 模式下通过 `session/load` 协议方法恢复 session。OpenCode 使用 `run --session`，与 Codex 的 `exec resume` 类似但 flag 名不同。
+Copilot / Cursor 不使用 `--resume` CLI flag（该 flag 仅在交互模式下有效，与 ACP 不兼容）。在 ACP 模式下通过 `session/load` 协议方法恢复 session。OpenCode 使用 `run --session`，与 Codex 的 `exec resume` 类似但 flag 名不同。
 
 ### 消息队列 (AsyncMessageInput)
 
@@ -125,7 +136,7 @@ Copilot / Gemini / Cursor 不使用 `--resume` CLI flag（该 flag 仅在交互�
 ### 文本提取
 
 - `extractText`：assistant text blocks → 拼接。`result.result` 仅在没有 assistant text 时作兜底（避免重复）
-- `extractThinking`：thinking/reasoning blocks → 输出到 stderr
+- `extractThinking`：thinking/reasoning blocks → 输出到 `[agent] thinking:` 段
 - `extractSessionId`：倒序扫描 `session_id`
 
 ## 重试机制
@@ -142,7 +153,7 @@ Copilot / Gemini / Cursor 不使用 `--resume` CLI flag（该 flag 仅在交互�
 
 ### 失败原因输出
 
-结构化 stderr 固定顺序：`[agent] stderr:`（仅 agent 原始 stderr/thinking）→ `[agent] error:`（wrapper 判定，仅失败时出现）。不含 `[agent] stdout:`。多 Agent fallback 时，中间失败 Agent 的输出不在最终 stderr 中；使用 `-d` 可在调试日志中按 attempt 即时查看 stdout/stderr 全文。
+结束时的 stderr 固定顺序：`[agent] thinking:`（模型思考内容，没有时整段省略）→ `[agent] stderr:`（仅子进程 stderr 或错误事件，没有时保留标题）→ `[agent] error:`（wrapper 判定，仅失败时出现）。不含 `[agent] stdout:`。多 Agent fallback 时，中间失败 Agent 的输出不在最终 stderr 中；使用 `-d` 可在调试日志中按 attempt 即时查看 stdout/thinking/stderr 全文。
 
 ### Session 复用
 
@@ -172,9 +183,9 @@ ACP provider 超时后发 `session/cancel` 并保留进程和连接，详见 [pr
 
 ## 日志
 
-- `-d` 关闭：wrapper 日志静默；stderr 只含最后一个 Agent 的 stderr 块 + 命令名 + session ID
+- `-d` 关闭：wrapper 日志静默；stderr 只含实时输出（见“实时输出”）和最后一个 Agent 的结束块 + 命令名 + session ID
 - `-d` 开启：`[wrapper][level][timestamp][agentName][attempt/maxAttempts] message` 格式；Agent 执行阶段 info/error/debug 均带 `[agentName][session]` 前缀（未开始 attempt 时 session 为 `-`）
-- 每次 attempt 失败时（`-d`），立即 dump 该次 stdout/stderr 全文到 debug 日志，再输出 error 原因行
+- 每次 attempt 失败时（`-d`），立即 dump 该次 stdout/thinking/stderr 全文到 debug 日志，再输出 error 原因行
 
 ## 文件结构
 
@@ -182,13 +193,13 @@ ACP provider 超时后发 `session/cancel` 并保留进程和连接，详见 [pr
 src/
   main.js                      — CLI 参数解析、重试循环、输出编排
   log.js                       — 日志模块
+  stream.js                    — 实时输出与心跳
   provider/
     create-async-input.js       — AsyncIterable 消息队列
     claude.js                   — Claude Agent SDK 适配
     acp.js                      — ACP 共享模块（Codex/Copilot 共用）
     codex.js                    — Codex ACP 适配
     copilot.js                  — Copilot ACP 适配
-    gemini.js                   — Gemini ACP 适配（复用 acp.js）
     cursor.js                   — Cursor ACP 适配（复用 acp.js）
     opencode.js                 — OpenCode run + JSON 适配
 scripts/
@@ -201,6 +212,5 @@ dist/                           — 构建产物（二进制 + bundle）
 
 - Codex provider：已实现，spawn + NDJSON 解析，见 `src/provider/codex.js`
 - Copilot provider：已实现，使用 `@agentclientprotocol/sdk` (ACP)，见 `src/provider/copilot.js` + `src/provider/acp.js`
-- Gemini provider：已实现，复用 ACP，见 `src/provider/gemini.js` + `src/provider/acp.js`
 - Cursor provider：已实现，复用 ACP，见 `src/provider/cursor.js` + `src/provider/acp.js`
 - OpenCode provider：已实现，spawn + NDJSON 解析，见 `src/provider/opencode.js`

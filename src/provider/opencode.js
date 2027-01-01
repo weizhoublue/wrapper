@@ -43,11 +43,22 @@ function extractThinking(events) {
   return parts.join("\n");
 }
 
-// diagnostics is stderr without thinking, so quota detection ignores model text.
-function buildStderr(events, childStderr) {
-  const diagnostics = extractErrors(events) || childStderr.trim();
-  const stderr = [extractThinking(events), diagnostics].filter(Boolean).join("\n");
-  return { stderr, diagnostics };
+// Pass an opencode event on to the live output.
+function emitEvent(e, onEvent) {
+  const part = e.part;
+  if (e.sessionID) onEvent({ type: "session", text: e.sessionID });
+  if (e.type === "reasoning") {
+    onEvent({ type: "thinking", text: part?.text, id: part?.id });
+  } else if (e.type === "text") {
+    onEvent({ type: "message", text: part?.text, id: part?.id });
+  } else if (e.type === "tool_use") {
+    const input = part?.state?.input;
+    const title = part?.state?.title;
+    const detail = input?.command || input?.filePath || input?.path || (title !== part?.tool && title);
+    onEvent({ type: "tool", text: [part?.tool || "tool", detail].filter(Boolean).join(": ") });
+  } else if (e.type === "error") {
+    onEvent({ type: "stderr", text: `${extractErrors([e])}\n` });
+  }
 }
 
 function extractSessionId(events) {
@@ -112,7 +123,7 @@ function ensureFlags(args, resume) {
   return out;
 }
 
-async function createSession({ command, timeout, resume }) {
+async function createSession({ command, timeout, resume, onEvent }) {
   const { command: cmd, args: baseArgs } = splitCommand(command);
 
   const resolved = which(cmd);
@@ -136,6 +147,7 @@ async function createSession({ command, timeout, resume }) {
     baseArgs: safeArgs,
     sessionId: resume || null,
     presetSessionId,
+    onEvent,
     deadline: timeout > 0 ? Date.now() + timeout * 1000 : Infinity,
     closed: false,
   };
@@ -206,32 +218,39 @@ async function send(session, prompt) {
         // tool subprocesses inherited the pipe fd they will keep it open even
         // after opencode is SIGKILL'd, so "close" may never fire.
         const stdout = extractText(events);
-        const { stderr, diagnostics } = buildStderr(events, childStderr);
+        const thinking = extractThinking(events);
+        const stderr = extractErrors(events) || childStderr.trim();
         const sessionId = extractSessionId(events) || targetId;
         session.sessionId = sessionId;
         log.debug("opencode: timeout sessionId=%s stdoutLen=%d stderrLen=%d",
           sessionId, stdout.length, stderr.length);
         drainAndUnref();
-        settle({ stdout, stderr: stderr || undefined, diagnostics, sessionId, exitCode: 1, timedOut: true });
+        settle({ stdout, thinking, stderr: stderr || undefined, sessionId, exitCode: 1, timedOut: true });
       }, remaining);
     }
 
     const rl = readline.createInterface({ input: child.stdout });
     rl.on("line", (line) => {
       try {
-        events.push(JSON.parse(line));
+        const event = JSON.parse(line);
+        events.push(event);
+        if (session.onEvent) emitEvent(event, session.onEvent);
       } catch {
         log.debug("opencode: non-JSON line: %s", line.slice(0, 80));
       }
     });
 
-    child.stderr.on("data", (chunk) => { childStderr += chunk.toString(); });
+    child.stderr.on("data", (chunk) => {
+      childStderr += chunk.toString();
+      session.onEvent?.({ type: "stderr", text: chunk.toString() });
+    });
 
     child.on("close", (exitCode) => {
       if (timer) clearTimeout(timer);
 
       const stdout = extractText(events);
-      const { stderr, diagnostics } = buildStderr(events, childStderr);
+      const thinking = extractThinking(events);
+      const stderr = extractErrors(events) || childStderr.trim();
       const sessionId = extractSessionId(events) || session.sessionId;
       session.sessionId = sessionId;
 
@@ -240,8 +259,8 @@ async function send(session, prompt) {
 
       settle({
         stdout,
+        thinking,
         stderr: stderr || undefined,
-        diagnostics,
         sessionId,
         exitCode: inferExitCode(events, exitCode, timedOut),
         timedOut,

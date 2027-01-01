@@ -2,7 +2,7 @@
 
 ## 概览
 
-wrapper 通过统一的 `provider` 接口对接不同的 AI coding agent CLI 工具。已实现 claude、codex、copilot、gemini、cursor、agy、opencode。
+wrapper 通过统一的 `provider` 接口对接不同的 AI coding agent CLI 工具。已实现 claude、codex、copilot、cursor、agy、opencode。
 
 本实现中参考了楼下项目的这个 Agent 对接方案
 https://github.com/getpaseo/paseo
@@ -10,10 +10,21 @@ https://github.com/getpaseo/paseo
 所有 provider 导出相同接口：
 
 ```javascript
-createSession({ command, timeout, resume }) → session   // 创建会话
-send(session, prompt) → { stdout, stderr, sessionId, exitCode }  // 发送消息
+createSession({ command, timeout, resume, onEvent }) → session   // 创建会话
+send(session, prompt) → { stdout, thinking, stderr, sessionId, exitCode }  // 发送消息
 closeSession(session)                             // 关闭会话
 ```
+
+`onEvent`（可选）在执行中接收 `{ type, text, id }` 事件，用于实时输出：
+
+| provider | 过程内容 |
+|----------|----------|
+| `copilot` / `cursor` | `thinking` 和回复按 chunk 输出，工具调用开始时输出摘要。`cursor` 与 `copilot` 共用 `acp.js`，未单独实测 |
+| `codex` | 工具调用开始时输出摘要，回复整段输出。`thinking` 取决于 `codex` 是否发出 `reasoning` 事件 |
+| `opencode` | `thinking` 在每一步结束时整段输出，工具摘要在工具完成后输出 |
+| `claude` / `agy` | 忽略 `onEvent`，只有 `attempt` 行和心跳 |
+
+`thinking` 是模型的思考内容，`stderr` 只放诊断输出（子进程 stderr 或错误事件）。wrapper 在结束时的 stderr 中分别输出 `[<command>] thinking:` 和 `[<command>] stderr:` 两段（内容已实时输出时省略），quota 检测不读 `thinking`。`agy` 不返回 `thinking`。Claude provider 不收集子进程 stderr，`stderr` 始终为空。
 
 即使用户通过 `-c` 自定义命令，provider 也会自动注入必需 flag（已有则不重复），保证非交互模式正常运行。
 
@@ -28,9 +39,6 @@ codex exec --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-che
 
 # copilot
 copilot --acp --allow-all-tools --allow-all-paths --allow-all-urls --no-ask-user
-
-# gemini
-gemini --acp --approval-mode=yolo --skip-trust
 
 # cursor
 agent --yolo --approve-mcps acp
@@ -47,7 +55,6 @@ opencode run --standalone --auto --format json
 | Claude | Agent SDK | `claude-agent-sdk` | `--dangerously-skip-permissions`, `--permission-mode=bypassPermissions`（SDK option 同步设置） | `--resume <id>` CLI flag | `result.subtype === "success" ? 0 : 1` |
 | Codex | spawn 子进程 + 二进制调用 NDJSON | 无 | `--json`, `--dangerously-bypass-approvals-and-sandbox`, `--skip-git-repo-check` | `exec resume <id>` 子命令 | 真实 OS 退出码 |
 | Copilot | ACP | `agentclientprotocol/sdk` | `--acp`, `--allow-all-tools`, `--allow-all-paths`, `--allow-all-urls`, `--no-ask-user` | ACP `session/load` 协议方法 | `inferAcpExitCode()` + 子进程码 |
-| Gemini | ACP | `agentclientprotocol/sdk` | `--acp`, `--approval-mode=yolo`, `--skip-trust` | ACP `session/load` 协议方法 | 同上 |
 | Cursor | ACP | `agentclientprotocol/sdk` | `--yolo`, `--approve-mcps`, `acp` | ACP `session/load` 协议方法 | 同上 |
 | agy | spawn 子进程 + log 提取 | 无 | `--dangerously-skip-permissions`, `--log-file`, `--print` | `--conversation <id>` CLI flag | 真实 OS 退出码 |
 | opencode | spawn 子进程 + 二进制调用 NDJSON | 无 | `run`, `--format json`, `--auto`, `--thinking`, `--standalone` | `--session <id>` CLI flag | 真实 OS 退出码 + JSON error 事件 |
@@ -186,6 +193,7 @@ Codex 通过 `codex exec resume <session_id>` 子命令实现 session resume。`
 - **NDJSON 解析**：`readline` 逐行读取 stdout，`JSON.parse` 解析每行事件
 - **文本提取**：`extractText` 取 `item.completed` 事件中 `item.type === "agent_message"` 的 text
 - **Thinking 提取**：`extractThinking` 取 `item.type === "reasoning"` 的 text
+- **失败原因**：本次 attempt 失败（非零退出码或超时）时，`extractFailure` 取 `turn.failed` 事件的 `error.message`，没有时取最后一个 `error` 事件的 `message`，追加到 `stderr`（如模型不可用）。成功时忽略 `error` 事件。quota 检测读 `stderr`，因此也会匹配这条原因
 - **Session ID**：`extractSessionId` 取 `thread.started` 事件的 `thread_id`
 - **超时**：main 每次 attempt 前重置 deadline；超时发 SIGTERM → 2s 后 SIGKILL
 
@@ -223,7 +231,7 @@ Copilot CLI **原生支持 ACP**。`copilot --acp` 进入 ACP server 模式，�
 | 当前版本 | `^0.21.1`（见 `package.json`） |
 | 协议版本 | `PROTOCOL_VERSION = 1` |
 
-### 退出码（ACP 共享，Copilot / Gemini / Cursor）
+### 退出码（ACP 共享，Copilot / Cursor）
 
 ACP prompt RPC 成功时，agent CLI 子进程通常仍在运行，**不会**自动把 shell 退出码交给 wrapper。`acp.js` 的 `inferAcpExitCode()` 为每次 prompt 推断 `exitCode`：
 
@@ -231,7 +239,7 @@ ACP prompt RPC 成功时，agent CLI 子进程通常仍在运行，**不会**自
 |------|----------|
 | `stopReason !== end_turn`（如 `refusal`、`max_tokens`） | 1 |
 | 子进程 stderr 或错误文本有以 `Error:` 开头的行。错误文本按 provider 提取，见下文 | 1 |
-| quota 文案命中该 provider 的 `LimitMsg` 模式。Copilot：错误文本任一行开头或子进程 stderr 开头；Gemini / Cursor：stdout 开头或子进程 stderr 开头 | 1 |
+| quota 文案命中该 provider 的 `LimitMsg` 模式。Copilot：错误文本任一行开头或子进程 stderr 开头；Cursor：stdout 开头或子进程 stderr 开头 | 1 |
 | 子进程在 session 期间退出 | 透传子进程码 |
 | 否则 | 0 |
 
@@ -241,9 +249,8 @@ ACP prompt RPC 成功时，agent CLI 子进程通常仍在运行，**不会**自
 |----------|----------|
 | Copilot | 不带 `messageId` 的 `agent_message_chunk`（模型回复带 `messageId`） |
 | Cursor | 本次 turn 的最后一个 `agent_message_chunk`，且以两个空格加 `Error: ` 开头 |
-| Gemini | 本次 turn 只收到一个 `agent_message_chunk` 时取该 chunk，否则为空 |
 
-Cursor / Gemini 的模型回复也不带 `messageId`，上述规则依据 Cursor agent 2026.12.23 和 Gemini CLI 0.43.0 的实现。
+Cursor 的模型回复也不带 `messageId`，上述规则依据 Cursor agent 2026.12.23 的实现。
 
 wrapper 的 `-q` 配额检测在 **`exitCode !== 0` 且 stdout 或 agent 诊断输出命中 `LimitMsg`** 时才判定为 206，避免正常回答正文中偶现限额文案时误判。诊断输出是子进程 stderr 或错误事件，不包含 thinking（适用于全部 provider）。
 
@@ -334,66 +341,6 @@ wrapper run -t copilot "hello" -d            # 实际调用
 wrapper run -t copilot -c 'copilot --allow-all-tools' "hello"  # 自定义 -c
 ```
 
-## Gemini
-
-### CLI 工具
-
-[Google Gemini CLI](https://github.com/google-gemini/gemini-cli)（CLI 命令：`gemini`）。当前版本：0.42.0。
-
-### 为什么用 ACP
-
-Gemini CLI **原生支持 ACP**。`gemini --acp` 进入 ACP server 模式，与 Copilot 使用完全相同的 ACP 协议。因此直接复用 `acp.js`，`gemini.js` 仅是一个注入 Gemini 特定 flag 的 thin wrapper（35 行）。
-
-### SDK
-
-| 项目 | 说明 |
-|------|------|
-| npm 包 | `@agentclientprotocol/sdk` |
-| 当前版本 | `^0.21.1`（见 `package.json`） |
-| 协议版本 | `PROTOCOL_VERSION = 1` |
-
-### 交互原理
-
-与 Copilot 完全一致，使用 `@agentclientprotocol/sdk` 通过 **JSON-RPC 2.0 / NDJSON over stdin/stdout** 通信。见 Copilot 章节的交互流程图。
-
-### 必需 flag（自动注入）
-
-`ensureFlags()` 在 `createSession` 时确保以下 flag 存在，即使用户通过 `-c` 自定义命令：
-
-| flag | 作用 | 注入位置 |
-|------|------|---------|
-| `--acp` | 开启 ACP 服务器模式 | `gemini` 之后 |
-| `--approval-mode=yolo` | 自动批准所有操作（非交互模式必需） | 末尾 |
-| `--skip-trust` | 跳过工作区信任确认 | 末尾 |
-
-**注意**：Gemini CLI 的 `--resume` CLI flag 仅在交互模式下有效，与 `--acp` 不兼容。Session resume 通过 ACP 协议原生方法实现，不以 CLI flag 形式注入。
-
-### Session Resume（`-s`）
-
-Gemini CLI v0.42.0 的 ACP 实现支持 `session/load` 协议。指定 `-s` 时，`acp.js` 调用 `connection.loadSession({ sessionId, cwd, mcpServers })`。Session ID 通过 ACP 响应返回，两次 `wrapper` 调用保持一致。
-
-### 关键实现细节
-
-- `gemini.js` 是 thin wrapper，复用 `acp.js` 的全部逻辑（`createSession`、`send`、`closeSession`）
-- `ensureFlags` 支持 `=` 和空格两种 flag 格式，正确检测已有 flag 避免重复注入
-- 其他 ACP 行为（`NonInteractiveClient`、文本提取、超时）共享 `acp.js`，无需重复实现
-
-### 升级方式
-
-```bash
-gemini --version  # 确认当前版本
-# 按 Gemini CLI 官方文档更新
-```
-
-升级后关注 Gemini CLI `--acp` 模式的行为变化（flag 名、ACP 能力支持）。
-
-验证：
-```bash
-npm test                                    # 单元测试 + 集成测试
-node --test test/provider/gemini.test.js    # Gemini 专用测试
-wrapper run -t gemini "hello" -d               # 实际调用
-```
-
 ## Cursor
 
 ### CLI 工具
@@ -413,7 +360,7 @@ Cursor CLI **原生支持 ACP**。默认以 `agent --yolo --approve-mcps acp` �
 
 ### 交互原理
 
-与 Copilot/Gemini 相同，复用 `src/provider/acp.js`。`cursor.js` 为 thin wrapper，负责 `ensureFlags` 注入 `acp` 子命令并传入 `provider: "cursor"` 以启用 `CursorNonInteractiveClient`。
+与 Copilot 相同，复用 `src/provider/acp.js`。`cursor.js` 为 thin wrapper，负责 `ensureFlags` 注入 `acp` 子命令并传入 `provider: "cursor"` 以启用 `CursorNonInteractiveClient`。
 
 ### 必需 flag（自动注入）
 
@@ -445,7 +392,7 @@ Cursor CLI **原生支持 ACP**。默认以 `agent --yolo --approve-mcps acp` �
 
 ### 认证
 
-假定用户已 `agent login` 或设置 `CURSOR_API_KEY`。Cursor ACP 在 `initialize` 后需调用 `authenticate({ methodId: "cursor_login" })` 完成协议握手（使用已有 CLI 凭证，不打开浏览器）。未登录时 `wrapAcpError` 返回可读提示（copilot/gemini 共用同一机制）。
+假定用户已 `agent login` 或设置 `CURSOR_API_KEY`。Cursor ACP 在 `initialize` 后需调用 `authenticate({ methodId: "cursor_login" })` 完成协议握手（使用已有 CLI 凭证，不打开浏览器）。未登录时 `wrapAcpError` 返回可读提示（与 copilot 共用同一机制）。
 
 ### 升级方式
 
@@ -489,7 +436,7 @@ OpenCode CLI 的 `opencode run` 支持非交互单次执行；加 `--format json
 | `run` | 非交互单次执行（否则进入 TUI） |
 | `--format json` | NDJSON 事件流，含 sessionID |
 | `--auto` | 自动批准权限（配置中显式 deny 的仍会被拒绝） |
-| `--thinking` | 输出 `reasoning` 事件，wrapper 写入 stderr（命令中已有 `--no-thinking` 时不注入） |
+| `--thinking` | 输出 `reasoning` 事件，wrapper 输出到 `[<command>] thinking:` 段（命令中已有 `--no-thinking` 时不注入） |
 | `--standalone` | 使用本次 run 私有的 server，而不是连接后台 service（命令中已有 `--server` 时不注入，二者互斥） |
 
 示例：`opencode` → `opencode run --format json --auto --thinking --standalone`

@@ -204,21 +204,20 @@ async function send(session, prompt) {
       if (session.events[i].type === "result") {
         const events = session.events.slice(prevLen);
         const stdout = extractText(events);
-        const stderr = extractThinking(events);
+        const thinking = extractThinking(events);
         const exitCode = session.events[i].subtype === "success" ? 0 : 1;
-        log.debug("claude provider: exitCode=%d sessionId=%s stdoutLen=%d stderrLen=%d",
-          exitCode, session.sessionId, stdout.length, stderr.length);
-        // stderr is thinking only, which quota detection must not read.
-        return { stdout, stderr, diagnostics: "", sessionId: session.sessionId, exitCode };
+        log.debug("claude provider: exitCode=%d sessionId=%s stdoutLen=%d thinkingLen=%d",
+          exitCode, session.sessionId, stdout.length, thinking.length);
+        return { stdout, thinking, stderr: "", sessionId: session.sessionId, exitCode };
       }
     }
 
     if (Date.now() >= session.deadline) {
       const events = session.events.slice(prevLen);
       const stdout = extractText(events);
-      const stderr = extractThinking(events);
+      const thinking = extractThinking(events);
       log.debug("claude provider: timeout reached");
-      return { stdout, stderr, sessionId: session.sessionId, exitCode: 1, timedOut: true };
+      return { stdout, thinking, stderr: "", sessionId: session.sessionId, exitCode: 1, timedOut: true };
     }
 
     await new Promise((resolve) => setTimeout(resolve, 100));

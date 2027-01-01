@@ -5,7 +5,7 @@ const fs = require("fs");
 const os = require("os");
 
 // Mock the providers
-const providers = ["claude", "codex", "copilot", "gemini", "cursor", "opencode"];
+const providers = ["claude", "codex", "copilot", "cursor", "opencode"];
 const mockProviders = {};
 
 for (const p of providers) {
@@ -262,7 +262,7 @@ describe("multi-agent fallback E2E", () => {
 
     assert.strictEqual(exitCode, EXIT_TIMEOUT);
     assert.ok(stdoutData.includes("out 2"));
-    assert.ok(!stderrData.includes("[claude]"));
+    assert.ok(!stderrData.includes("[claude] stderr:"));
     assert.ok(stderrData.includes("[copilot] stderr:\nerr 2"));
     assert.ok(stderrData.includes("[copilot] error:"));
     assert.ok(stderrData.includes("timed out after"));
@@ -478,11 +478,11 @@ describe("multi-agent fallback E2E", () => {
     assert.ok(!stderrData.includes("quota exceeded"));
   });
 
-  it("checks diagnostics instead of stderr for quota text", async () => {
+  it("does not read thinking for quota text", async () => {
     mockProviders.codex.sendMock = () => ({
       stdout: "",
-      stderr: "thinking about: hit your usage limit",
-      diagnostics: "",
+      thinking: "hit your usage limit",
+      stderr: "",
       sessionId: "codex-session",
       exitCode: 1,
     });
@@ -491,21 +491,6 @@ describe("multi-agent fallback E2E", () => {
 
     assert.strictEqual(exitCode, 1);
     assert.ok(!stderrData.includes("quota exceeded"));
-  });
-
-  it("exits 206 when gemini quota pattern matches on non-zero exit", async () => {
-    mockProviders.gemini.sendMock = () => ({
-      stdout: "",
-      stderr: "You have exhausted your capacity",
-      sessionId: "gemini-session",
-      exitCode: 1,
-    });
-
-    await runMain(["run", "-t", "gemini", "hello"]);
-
-    assert.strictEqual(exitCode, EXIT_QUOTA_EXCEEDED);
-    assert.ok(stderrData.includes("[gemini] error:"));
-    assert.ok(stderrData.includes("quota exceeded: /You have exhausted your capacity/i matched"));
   });
 
   it("exits 206 when claude quota pattern matches on non-zero exit", async () => {
@@ -712,6 +697,56 @@ describe("multi-agent fallback E2E", () => {
     assert.strictEqual(exitCode, 1);
     assert.ok(stderrData.includes("non-zero exit code 1"));
     assert.ok(!stderrData.includes("quota exceeded"));
+  });
+
+  it("prints streamed content once, before the final answer", async () => {
+    let onEvent;
+    mockProviders.copilot.createSessionMock = (opts) => {
+      onEvent = opts.onEvent;
+      return { sessionId: "copilot-session" };
+    };
+    mockProviders.copilot.sendMock = () => {
+      onEvent({ type: "thinking", text: "pondering" });
+      assert.strictEqual(stdoutData, "");
+      return { stdout: "answer", thinking: "pondering", stderr: "", sessionId: "copilot-session", exitCode: 0 };
+    };
+
+    await runMain(["run", "-t", "copilot", "--enable-throttle", "false", "hello"]);
+
+    assert.strictEqual(stdoutData, "answer\n");
+    assert.strictEqual(stderrData.match(/pondering/g).length, 1);
+    assert.ok(stderrData.includes("[copilot] attempt 1/2\n[copilot] thinking:\npondering\n\n[agent session]"));
+    assert.ok(stderrData.endsWith("\n[agent session]\n0\ncopilot\ncopilot-session\n"));
+  });
+
+  it("does not repeat live output of an agent whose session creation failed", async () => {
+    mockProviders.copilot.createSessionMock = (opts) => {
+      opts.onEvent({ type: "stderr", text: "boot-noise\n" });
+      throw new Error("boot failed");
+    };
+
+    await runMain(["run", "-t", "copilot", "--enable-throttle", "false", "hello"]);
+
+    assert.strictEqual(exitCode, EXIT_PROVIDER_ERROR);
+    assert.strictEqual(stderrData.match(/\[copilot\] stderr:/g).length, 1);
+    assert.ok(stderrData.includes("[copilot] error:\nsession creation failed: boot failed\n"));
+  });
+
+  it("prints the output only at the end with --enable-stream false", async () => {
+    let onEvent = "unset";
+    mockProviders.copilot.createSessionMock = (opts) => {
+      onEvent = opts.onEvent;
+      return { sessionId: "copilot-session" };
+    };
+    mockProviders.copilot.sendMock = () => (
+      { stdout: "answer", thinking: "pondering", stderr: "", sessionId: "copilot-session", exitCode: 0 }
+    );
+
+    await runMain(["run", "-t", "copilot", "--enable-throttle", "false", "--enable-stream", "false", "hello"]);
+
+    assert.strictEqual(onEvent, undefined);
+    assert.ok(!stderrData.includes("attempt 1/2\n"));
+    assert.ok(stderrData.includes("\n[copilot] thinking:\npondering\n\n[copilot] stderr:\n"));
   });
 
   it("prints version and exits", async () => {

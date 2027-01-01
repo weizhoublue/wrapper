@@ -22,7 +22,7 @@ const {
   closeSession,
 } = require("../../src/provider/codex");
 
-function makeMockCodexChild(lines, exitCode = 0) {
+function makeMockCodexChild(lines, exitCode = 0, stderrText = "") {
   const EventEmitter = require("events");
   const child = new EventEmitter();
   const stdoutStream = new Readable({ read() {} });
@@ -31,6 +31,7 @@ function makeMockCodexChild(lines, exitCode = 0) {
   child.kill = () => {};
   child.unref = () => {};
   process.nextTick(() => {
+    if (stderrText) child.stderr.emit("data", stderrText);
     for (const line of lines) {
       stdoutStream.push(line + "\n");
     }
@@ -212,16 +213,71 @@ describe("Codex provider - send retry session continuity", () => {
     }
   });
 
-  it("keeps reasoning out of diagnostics", async () => {
+  it("reports events while the process runs", async () => {
+    const events = [];
+    const session = await createSession({ command: "node", timeout: 10, onEvent: (e) => events.push(e) });
+    const command = { id: "c", type: "command_execution", command: "ls" };
+    const search = { id: "w", type: "web_search", action: { type: "other" }, query: "" };
+    mockSpawnFn = () => makeMockCodexChild([
+      JSON.stringify({ type: "thread.started", thread_id: "t" }),
+      JSON.stringify({ type: "item.completed", item: { id: "r", type: "reasoning", text: "hmm" } }),
+      JSON.stringify({ type: "item.started", item: command }),
+      JSON.stringify({ type: "item.completed", item: command }),
+      JSON.stringify({ type: "item.started", item: search }),
+      JSON.stringify({ type: "item.completed", item: { ...search, query: "node lts" } }),
+      JSON.stringify({ type: "item.completed", item: { id: "m", type: "agent_message", text: "ok" } }),
+      JSON.stringify({ type: "error", message: "boom" }),
+      JSON.stringify({ type: "turn.failed", error: { message: "boom" } }),
+    ], 1, "warn\n");
+
+    try {
+      await sendWithFastMinWait(session, "prompt");
+      assert.deepStrictEqual(events, [
+        { type: "stderr", text: "warn\n" },
+        { type: "session", text: "t" },
+        { type: "thinking", text: "hmm", id: "r" },
+        { type: "tool", text: "command_execution: ls" },
+        { type: "tool", text: "web_search: node lts" },
+        { type: "message", text: "ok", id: "m" },
+        { type: "stderr", text: "boom\n" },
+      ]);
+    } finally {
+      mockSpawnFn = null;
+      await closeSession(session);
+    }
+  });
+
+  it("returns reasoning as thinking and keeps child stderr", async () => {
     const session = await createSession({ command: "node", timeout: 10 });
     mockSpawnFn = () => makeMockCodexChild([
       JSON.stringify({ type: "item.completed", item: { type: "reasoning", text: "hit your usage limit" } }),
-    ], 1);
+    ], 1, "real diagnostic\n");
 
     try {
       const result = await sendWithFastMinWait(session, "prompt");
-      assert.strictEqual(result.stderr, "hit your usage limit");
-      assert.strictEqual(result.diagnostics, "");
+      assert.strictEqual(result.thinking, "hit your usage limit");
+      assert.strictEqual(result.stderr, "real diagnostic");
+    } finally {
+      mockSpawnFn = null;
+      await closeSession(session);
+    }
+  });
+
+  it("appends the turn.failed reason to stderr only when the run fails", async () => {
+    const session = await createSession({ command: "node", timeout: 10 });
+    const events = [
+      JSON.stringify({ type: "error", message: "Reconnecting... 1/5" }),
+      JSON.stringify({ type: "turn.failed", error: { message: "The 'x' model is not supported" } }),
+    ];
+
+    try {
+      mockSpawnFn = () => makeMockCodexChild(events, 1, "child warning\n");
+      const failed = await sendWithFastMinWait(session, "prompt");
+      assert.strictEqual(failed.stderr, "child warning\nThe 'x' model is not supported");
+
+      mockSpawnFn = () => makeMockCodexChild([events[0]], 0);
+      const recovered = await sendWithFastMinWait(session, "prompt");
+      assert.strictEqual(recovered.stderr, undefined);
     } finally {
       mockSpawnFn = null;
       await closeSession(session);

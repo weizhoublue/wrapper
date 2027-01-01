@@ -7,7 +7,6 @@ const DEFAULTS = {
   claude: "claude --dangerously-skip-permissions --permission-mode=bypassPermissions",
   codex: "codex exec --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check",
   copilot: "copilot --acp --allow-all-tools --allow-all-paths --allow-all-urls --no-ask-user",
-  gemini: "gemini --acp --approval-mode=yolo --skip-trust",
   cursor: "agent --yolo --approve-mcps acp",
   agy: "agy --dangerously-skip-permissions ",
   opencode: "opencode run --standalone --auto --format json",
@@ -18,7 +17,7 @@ const RUN_HELP = `用法: wrapper run <选项...> <提示词>
 一次性 AI 编码代理 CLI 封装器。
 
 选项:
-    -t, --type <名称>                 代理类型: claude, codex, copilot, gemini, cursor, agy, opencode (默认: claude)
+    -t, --type <名称>                 代理类型: claude, codex, copilot, cursor, agy, opencode (默认: claude)
                                           可多次指定该选项，实现 fallback 调用 agent
     -c, --command <命令>              执行命令 (须紧跟 -t 之后，默认根据 -t 决定)
     -d, --debug                      开启调试日志输出到 stderr
@@ -36,22 +35,28 @@ const RUN_HELP = `用法: wrapper run <选项...> <提示词>
                                          冷却状态跨进程共享在 ~/.wrapper/throttle.json
     -n, --no-quota                   关闭 agent 订阅额度耗尽检测
                                         检测开启时，如果 api 返回结果显示额度耗尽，则不再重试该 agent，直接 fallback 到下一个 agent
-                                        当前支持 codex copilot gemini opencode(v2)
+                                        当前支持 codex copilot opencode(v2)
                                         不支持 claude 和 cursor（不知道长什么样） 
                                         无法检测 agy（无任何提示）
     -r, --retry <次数>               每个 agent 最大重试次数 ，每次重试都使用前一次的会话来继续(默认: 2)
                                        如果多次指定 -t，每个 agent 有独立的重试次数
                                        如果不满足 -e 选项、-o 选项、 或者命令返回码非0、或者返回空的标准输出，则会重试运行
                                        -x 选项匹配时，直接不重试
+    --enable-stream <true|false>     agent 运行中实时向 stderr 输出思考和中间过程（默认: true）
+                                         支持 codex copilot cursor opencode，静默超过 60 秒时输出心跳行
+                                         claude 和 agy 只有 attempt 标记和心跳，内容仍在结束时输出
+                                         false 时 stderr 只在结束时一次性输出
     -s, --resume <id>               恢复之前的会话（不能同多次调用 -t 配合）
     -o, --timeout <秒>              单次 attempt 超时秒数，超时后纳入 -r 重试 (默认: 3600，即 1 小时；0 表示不限时)
     -h, --help                      显示此帮助
 
 输出:
     stdout  = 最后一个 agent 的标准输出
-    stderr  = 最后一个 agent 的标准错误输出（失败时含 [agent] error: 判定原因）
+    stderr  = 运行中实时输出每个 agent 的 attempt 标记和 thinking: message: tool: stderr: 内容
+              claude agy 或 --enable-stream false 时，在结束时输出最后一个 agent 的
+              [agent] thinking: 段（有思考内容时）和 [agent] stderr: 段
+              （失败时含 [agent] error: 判定原因）
               倒数第三行为退出码，倒数第二行为 agent 命令名，最后一行为会话 ID
-              多 agent fallback 时，中间失败 agent 的输出仅在 -d 调试日志中可见
     退出码   = 最后一个 agent 的退出码
               特定退出码：
                 0   成功
@@ -88,9 +93,6 @@ codex:
 
 copilot:
     wrapper run -t copilot -d "say hi in one word"
-
-gemini:
-    wrapper run -t gemini -d "say hi in one word"
 
 agy:
    wrapper run -t agy -d "say hi in one word"
@@ -153,7 +155,7 @@ function parseRunArgs(argv) {
     "-t", "--type", "-c", "--command",
     "-e", "--reg", "-x", "--exclude",
     "-r", "--retry", "-s", "--resume", "-o", "--timeout",
-    "--enable-throttle", "--throttle-duration",
+    "--enable-throttle", "--throttle-duration", "--enable-stream",
   ]);
 
   if (runArgs.length >= 2 && OPTION_TAKES_VALUE.has(runArgs[runArgs.length - 2])) {
@@ -223,6 +225,7 @@ function parseRunArgs(argv) {
   let quotaExplicit = null;
   let throttleExplicit = null;
   let throttleDurationRaw = null;
+  let stream = true;
   const parsedRemainingArgs = [];
   for (let i = 0; i < remainingArgs.length; i++) {
     const arg = remainingArgs[i];
@@ -242,6 +245,12 @@ function parseRunArgs(argv) {
         throw new Error("--enable-throttle requires a value: true or false");
       }
       throttleExplicit = val.toLowerCase() === "true";
+    } else if (arg === "--enable-stream") {
+      const val = remainingArgs[++i];
+      if (!val || !["true", "false"].includes(val.toLowerCase())) {
+        throw new Error("--enable-stream requires a value: true or false");
+      }
+      stream = val.toLowerCase() === "true";
     } else if (arg === "--throttle-duration") {
       throttleDurationRaw = remainingArgs[++i];
     } else {
@@ -301,6 +310,7 @@ function parseRunArgs(argv) {
     agents,
     throttle: throttleEnabled,
     throttleDuration,
+    stream,
   };
 }
 

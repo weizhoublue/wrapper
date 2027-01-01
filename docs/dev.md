@@ -20,7 +20,6 @@ node --test test/log.test.js                # 日志模块
 node --test test/main.test.js               # 参数解析 + 流程
 node --test test/fallback.test.js           # 多 agent fallback + exclude 集成测试
 node --test test/provider/claude.test.js    # Claude provider
-node --test test/provider/gemini.test.js    # Gemini provider 集成测试
 node --test test/smoke.test.js              # 集成测试（需 claude CLI）
 ```
 
@@ -30,12 +29,12 @@ node --test test/smoke.test.js              # 集成测试（需 claude CLI）
 src/
   main.js               — 入口：参数解析、主流程、重试逻辑、输出编排
   log.js                — 日志模块（仅 -d 开启时输出）
+  stream.js             — 实时输出与心跳
   provider/
     create-async-input.js — AsyncIterable 消息队列（push/end/iterable）
     claude.js            — Claude Agent SDK 适配
     codex.js             — Codex spawn + NDJSON 适配
     copilot.js           — Copilot ACP 适配
-    gemini.js            — Gemini ACP 适配（复用 acp.js）
     cursor.js            — Cursor ACP 适配（复用 acp.js）
 test/
   log.test.js
@@ -43,7 +42,6 @@ test/
   fallback.test.js
   provider/
     claude.test.js
-    gemini.test.js
   smoke.test.js
 ```
 
@@ -53,12 +51,13 @@ test/
 
 ```javascript
 // Session 模式（支持重试复用同一 session）
-provider.createSession({ command, timeout }) → session
-provider.send(session, prompt) → { stdout, stderr, sessionId, exitCode }
+// onEvent 可选：执行中接收 { type, text, id }，见 design.md“实时输出”
+provider.createSession({ command, timeout, onEvent }) → session
+provider.send(session, prompt) → { stdout, thinking, stderr, sessionId, exitCode }
 provider.closeSession(session)
 
 // 便捷一次性调用（内部 createSession → send → closeSession）
-provider.run({ command, prompt, timeout }) → { stdout, stderr, sessionId, exitCode }
+provider.run({ command, prompt, timeout }) → { stdout, thinking, stderr, sessionId, exitCode }
 ```
 
 ### Session 复用
@@ -75,7 +74,8 @@ provider.run({ command, prompt, timeout }) → { stdout, stderr, sessionId, exit
 ### 输出收集
 
 - **stdout**：assistant text blocks（最终回答），`result.result` 仅作兜底
-- **stderr**：thinking/reasoning blocks（思考过程）
+- **thinking**：thinking/reasoning blocks（思考过程）
+- **stderr**：诊断输出，Claude provider 不收集子进程 stderr，固定为空
 - **session ID**：从 SDK 事件的 `session_id` 字段提取
 
 ### 命令验证
@@ -92,14 +92,14 @@ provider.run({ command, prompt, timeout }) → { stdout, stderr, sessionId, exit
 - 输出为空或纯空白 → 重试
 - 指定 regex 且不匹配 → 重试
 
-`retryReason(stdout, regex)` 生成详细原因日志。重试时 `-d` 开启会同时打印上次尝试的完整 stdout/stderr。
+`retryReason(stdout, regex)` 生成详细原因日志。重试时 `-d` 开启会同时打印上次尝试的完整 stdout/thinking/stderr。
 
 ### 失败原因输出（`[agent] error:`）
 
-结构化 stderr 固定顺序：
+结束时的 stderr 固定顺序（内容已实时输出时省略 1 和 2）：
 
-1. `[agent] stdout:` — agent 标准输出（无内容仍保留标签）
-2. `[agent] stderr:` — agent 标准错误（不含 wrapper 提示）
+1. `[agent] thinking:` — 模型思考内容（没有时整段省略）
+2. `[agent] stderr:` — 子进程 stderr 或错误事件（无内容仍保留标签，不含 wrapper 提示）
 3. `[agent] error:` — wrapper 判定原因（仅失败时，无需 `-d`）
 
 `-d` 仅额外输出 `[wrapper][level][timestamp]` 调试日志。
@@ -133,7 +133,7 @@ provider.run({ command, prompt, timeout }) → { stdout, stderr, sessionId, exit
 ### 日志
 
 - 格式：`[wrapper][level][YYYY-MM-DD HH:MM:SS] message`
-- `-d` 关闭：所有日志静默，stderr 仅包含思考过程 + session ID
+- `-d` 关闭：所有日志静默，stderr 仅包含实时输出、思考过程、诊断输出和 session ID
 - `-d` 开启：info/debug/error 全部输出到 stderr
 
 ### Provider 加载
@@ -143,7 +143,6 @@ const providers = {
   claude: require("./provider/claude"),
   codex: require("./provider/codex"),
   copilot: require("./provider/copilot"),
-  gemini: require("./provider/gemini"),
   cursor: require("./provider/cursor"),
 };
 const provider = providers[opts.type];
@@ -163,5 +162,5 @@ const provider = providers[opts.type];
 ### 文本提取
 
 - `extractText(events)`：提取 `assistant` 消息中的 `text` 类型 content block。避免重复：`result.result` 仅在没有 assistant text 时作兜底
-- `extractThinking(events)`：提取 `assistant` 消息中的 `thinking` 类型 content block，输出到 stderr
+- `extractThinking(events)`：提取 `assistant` 消息中的 `thinking` 类型 content block，输出到 `[agent] thinking:` 段
 - `extractSessionId(events)`：从后往前扫描事件的 `session_id` 字段

@@ -3,6 +3,7 @@ const path = require("path");
 const os = require("os");
 const fs = require("fs");
 const log = require("./log");
+const { createStream } = require("./stream");
 const { LimitMsg, isQuotaExceeded, quotaReasonBrief } = require("./limit-msg");
 const { checkThrottle, recordExhausted, toLocalISOString } = require("./throttle");
 const { splitCommand } = require("./command");
@@ -55,15 +56,23 @@ function buildStderrOutput(agentCommandName, sessionId, result, exitCode) {
   const name = result.commandName;
 
   parts.push("");
-  parts.push(`[${name}] stderr:`);
-  if (result.stderr) parts.push(result.stderr);
+  // Streamed content is already on stderr.
+  if (!result.streamed) {
+    if (result.thinking) {
+      parts.push(`[${name}] thinking:`);
+      parts.push(result.thinking);
+      parts.push("");
+    }
+    parts.push(`[${name}] stderr:`);
+    if (result.stderr) parts.push(result.stderr);
+    if (result.wrapperError) parts.push("");
+  }
   if (result.wrapperError) {
-    parts.push("");
     parts.push(`[${name}] error:`);
     parts.push(result.wrapperError);
   }
 
-  parts.push("");
+  if (parts.length > 1) parts.push("");
   parts.push("[agent session]");
   parts.push(String(exitCode));
   if (agentCommandName) parts.push(agentCommandName);
@@ -113,9 +122,10 @@ function exhaustedReason(stdout, regex, maxAttempts) {
   return `all ${maxAttempts} attempts exhausted: ${retryReasonBrief(stdout, regex)}`;
 }
 
-function logAttemptOutput(agentName, attempt, stdout, stderr) {
-  log.debug("agent %s attempt session %d stdout:\n%s", agentName, attempt, stdout || "(empty)");
-  log.debug("agent %s attempt session %d stderr:\n%s", agentName, attempt, stderr || "(empty)");
+function logAttemptOutput(agentName, attempt, result) {
+  log.debug("agent %s attempt session %d stdout:\n%s", agentName, attempt, result?.stdout || "(empty)");
+  if (result?.thinking) log.debug("agent %s attempt session %d thinking:\n%s", agentName, attempt, result.thinking);
+  log.debug("agent %s attempt session %d stderr:\n%s", agentName, attempt, result?.stderr || "(empty)");
 }
 
 async function main() {
@@ -156,7 +166,6 @@ async function main() {
     claude: require("./provider/claude"),
     codex: require("./provider/codex"),
     copilot: require("./provider/copilot"),
-    gemini: require("./provider/gemini"),
     cursor: require("./provider/cursor"),
     agy: require("./provider/agy"),
     opencode: require("./provider/opencode"),
@@ -198,10 +207,16 @@ async function main() {
         process.stdout.write("\n");
         const lastEntry = allResults[allResults.length - 1];
         process.stderr.write(buildStderrOutput(agent.commandName, "", lastEntry, EXIT_THROTTLE_SKIP) + "\n");
-        process.exit(EXIT_THROTTLE_SKIP);
+        // process.exit() would drop stderr still queued for a slow reader.
+        return EXIT_THROTTLE_SKIP;
       }
     }
     // --- end throttle check ---
+
+    const maxAttempts = Math.max(1, opts.retry);
+    const live = opts.stream ? createStream(agent.commandName) : null;
+    live?.line(`attempt 1/${maxAttempts}`);
+    live?.startHeartbeat();
 
     let session;
     try {
@@ -210,9 +225,11 @@ async function main() {
         timeout: opts.timeout,
         resume: opts.resume,
         isCustom: agent.isCustom || false,
+        onEvent: live?.emit,
       });
     } catch (err) {
-      logAttemptOutput(agent.commandName, 1, "", "");
+      live?.close();
+      logAttemptOutput(agent.commandName, 1);
       log.error("failed to create session for %s: %s", agent.commandName, err.message);
       allResults.push({
         commandName: agent.commandName,
@@ -222,6 +239,7 @@ async function main() {
         sessionCreationFailed: true,
         commandNotFound: err.message.startsWith("command not found"),
         wrapperError: `session creation failed: ${err.message}`,
+        streamed: live?.hasContent(),
       });
       if (agentIdx < opts.agents.length - 1) {
         log.error("agent %s failed, falling back to next agent", agent.commandName);
@@ -240,8 +258,9 @@ async function main() {
     let agentDone = false; // whether broke retry loop due to timeout/error/non-zero exit
 
     try {
-      const maxAttempts = Math.max(1, opts.retry);
       for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        if (attempt > 0) live?.line(`attempt ${attempt + 1}/${maxAttempts}`);
+        live?.startHeartbeat();
         log.setContext({ agentName: agent.commandName, attempt: attempt + 1, maxAttempts });
         log.debug("agent %s attempt session %d/%d command=%s", agent.commandName, attempt + 1, maxAttempts, agent.command);
         log.info("agent %s attempt session %d/%d session=%s", agent.commandName, attempt + 1, maxAttempts, session.sessionId || "(pending)");
@@ -256,11 +275,12 @@ async function main() {
         } catch (err) {
           const duration = ((performance.now() - attemptStartTime) / 1000).toFixed(2);
           log.debug("agent %s attempt session %d failed, duration: %ss", agent.commandName, attempt + 1, duration);
-          logAttemptOutput(agent.commandName, attempt + 1, lastResult?.stdout, lastResult?.stderr);
+          logAttemptOutput(agent.commandName, attempt + 1, lastResult);
           log.error("provider send failed for %s: %s", agent.commandName, err.message);
           allResults.push({
             commandName: agent.commandName,
             stdout: lastResult?.stdout || "",
+            thinking: lastResult?.thinking,
             stderr: lastResult?.stderr || "",
             sessionId: session?.sessionId || "",
             sendFailed: true,
@@ -268,6 +288,8 @@ async function main() {
           });
           agentDone = true;
           break; // fallback to next agent
+        } finally {
+          live?.stopHeartbeat();
         }
 
         const duration = ((performance.now() - attemptStartTime) / 1000).toFixed(2);
@@ -278,12 +300,13 @@ async function main() {
           agent.commandName, attempt + 1, (lastResult.stderr || "").length);
 
         if (lastResult.timedOut) {
-          logAttemptOutput(agent.commandName, attempt + 1, lastResult.stdout, lastResult.stderr);
+          logAttemptOutput(agent.commandName, attempt + 1, lastResult);
           log.error("agent %s attempt session %d: timed out after %ds", agent.commandName, attempt + 1, opts.timeout);
           if (attempt + 1 >= maxAttempts) {
             allResults.push({
               commandName: agent.commandName,
               stdout: lastResult.stdout || "",
+              thinking: lastResult.thinking,
               stderr: lastResult.stderr || "",
               sessionId: session.sessionId || lastResult.sessionId || "",
               timedOut: true,
@@ -302,15 +325,16 @@ async function main() {
         }
 
         if (lastResult.exitCode && lastResult.exitCode !== 0) {
-          // Providers that put thinking in stderr also return diagnostics without it.
-          if (opts.quota && isQuotaExceeded(agent.type, lastResult.stdout, lastResult.diagnostics ?? lastResult.stderr)) {
+          // Thinking is model text, so quota detection must not read it.
+          if (opts.quota && isQuotaExceeded(agent.type, lastResult.stdout, lastResult.stderr)) {
             const pattern = LimitMsg[agent.type];
-            logAttemptOutput(agent.commandName, attempt + 1, lastResult.stdout, lastResult.stderr);
+            logAttemptOutput(agent.commandName, attempt + 1, lastResult);
             log.error("agent %s attempt session %d: quota exceeded — /%s/i matched",
               agent.commandName, attempt + 1, pattern);
             allResults.push({
               commandName: agent.commandName,
               stdout: lastResult.stdout || "",
+              thinking: lastResult.thinking,
               stderr: lastResult.stderr || "",
               sessionId: session.sessionId || lastResult.sessionId || "",
               exitCode: lastResult.exitCode,
@@ -328,11 +352,12 @@ async function main() {
             break;
           }
 
-          logAttemptOutput(agent.commandName, attempt + 1, lastResult.stdout, lastResult.stderr);
+          logAttemptOutput(agent.commandName, attempt + 1, lastResult);
           log.error("agent %s attempt session %d: non-zero exit code %d", agent.commandName, attempt + 1, lastResult.exitCode);
           allResults.push({
             commandName: agent.commandName,
             stdout: lastResult.stdout || "",
+            thinking: lastResult.thinking,
             stderr: lastResult.stderr || "",
             sessionId: session.sessionId || lastResult.sessionId || "",
             exitCode: lastResult.exitCode,
@@ -344,11 +369,12 @@ async function main() {
 
         if (excludeRegex && excludeRegex.test(lastResult.stdout)) {
           const reason = excludeReason(lastResult.stdout, excludeRegex);
-          logAttemptOutput(agent.commandName, attempt + 1, lastResult.stdout, lastResult.stderr);
+          logAttemptOutput(agent.commandName, attempt + 1, lastResult);
           log.error("agent %s attempt session %d: excluded pattern matched — %s", agent.commandName, attempt + 1, reason);
           allResults.push({
             commandName: agent.commandName,
             stdout: lastResult.stdout || "",
+            thinking: lastResult.thinking,
             stderr: lastResult.stderr || "",
             sessionId: session.sessionId || lastResult.sessionId || "",
             excludeMatched: true,
@@ -364,13 +390,14 @@ async function main() {
           allResults.push({
             commandName: agent.commandName,
             stdout: lastResult.stdout || "",
+            thinking: lastResult.thinking,
             stderr: lastResult.stderr || "",
             sessionId: session.sessionId || lastResult.sessionId || "",
           });
           break;
         }
 
-        logAttemptOutput(agent.commandName, attempt + 1, lastResult.stdout, lastResult.stderr);
+        logAttemptOutput(agent.commandName, attempt + 1, lastResult);
         const continueSessionId = session.sessionId || lastResult.sessionId || "";
         if (continueSessionId) {
           log.debug("retry: continuing session %s", continueSessionId);
@@ -386,6 +413,7 @@ async function main() {
         allResults.push({
           commandName: agent.commandName,
           stdout: lastResult?.stdout || "",
+          thinking: lastResult?.thinking,
           stderr: lastResult?.stderr || "",
           sessionId: session.sessionId || lastResult?.sessionId || "",
           exhausted: true,
@@ -394,7 +422,9 @@ async function main() {
       }
     } finally {
       try { await provider.closeSession(session); } catch {}
+      live?.close();
     }
+    allResults[allResults.length - 1].streamed = live?.hasContent();
 
     if (agentSuccess) {
       const out = collapseBlankLines(lastResult.stdout);
