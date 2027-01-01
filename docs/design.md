@@ -77,7 +77,7 @@ wrapper throttle [-l | -d <id>]
 | 203 | 超时 |
 | 204 | 命令未找到 |
 | 205 | 排除正则匹配（stdout 命中 `-x` 模式） |
-| 206 | 订阅额度耗尽（非零退出且 stdout/stderr 命中内置 `LimitMsg` 模式） |
+| 206 | 订阅额度耗尽（非零退出且 stdout 或 agent 诊断输出命中内置 `LimitMsg` 模式，不检查 thinking） |
 
 退出码从 200 起步，避免和 claude 命令退出码（0/1/2）冲突。
 
@@ -146,11 +146,13 @@ Copilot / Gemini / Cursor 不使用 `--resume` CLI flag（该 flag 仅在交互�
 
 ### Session 复用
 
-`-r` 重试在同一 agent 的同一 session 中进行，不跨 fallback agent 传递 session id。Claude/ACP 使用长连接复用 session；Codex/OpenCode/Agy 每次 spawn 新进程但在后续 attempt 注入 resume 参数（`exec resume`、`--session`、`--conversation`）。用户 `-s` 指定外部 session；未指定时 attempt 1 新建，attempt 2+ 自动 resume。agent 保留上一轮对话上下文，regex 不匹配重试时更可能给出不同答案。
+`-r` 重试在同一 agent 的同一 session 中进行，不跨 fallback agent 传递 session id。Claude/ACP 使用长连接复用 session；Codex/OpenCode/Agy 每次 spawn 新进程但在后续 attempt 注入 resume 参数（`exec resume`、`--session`、`--conversation`）。用户 `-s` 指定外部 session；未指定时 attempt 1 新建（OpenCode 由 wrapper 预先生成 session id），attempt 2+ 自动 resume。agent 保留上一轮对话上下文，regex 不匹配重试时更可能给出不同答案。
 
 ### 超时
 
 每次 attempt 开始前重置 deadline（`Date.now() + timeout*1000`），即 `-o` 表示单次 attempt 的超时秒数，重试时重新计时。`-o 0` 表示无超时（deadline = Infinity）。
+
+ACP provider 超时后发 `session/cancel` 并保留进程和连接，详见 [providers.md](./providers.md)。
 
 ### 退出码
 

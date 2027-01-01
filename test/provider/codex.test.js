@@ -212,6 +212,22 @@ describe("Codex provider - send retry session continuity", () => {
     }
   });
 
+  it("keeps reasoning out of diagnostics", async () => {
+    const session = await createSession({ command: "node", timeout: 10 });
+    mockSpawnFn = () => makeMockCodexChild([
+      JSON.stringify({ type: "item.completed", item: { type: "reasoning", text: "hit your usage limit" } }),
+    ], 1);
+
+    try {
+      const result = await sendWithFastMinWait(session, "prompt");
+      assert.strictEqual(result.stderr, "hit your usage limit");
+      assert.strictEqual(result.diagnostics, "");
+    } finally {
+      mockSpawnFn = null;
+      await closeSession(session);
+    }
+  });
+
   it("does not duplicate resume when createSession already has resume from -s", async () => {
     const resumeId = "existing-session-id";
     const session = await createSession({ command: "node", timeout: 10, resume: resumeId });

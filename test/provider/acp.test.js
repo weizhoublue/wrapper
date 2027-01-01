@@ -1,7 +1,12 @@
 const { describe, it } = require("node:test");
 const assert = require("node:assert");
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
 
 const {
+  createSession,
+  closeSession,
   extractText,
   extractThinking,
   inferAcpExitCode,
@@ -125,6 +130,19 @@ describe("ACP - extractThinking", () => {
     assert.strictEqual(extractThinking(notifications, null), "Let me analyze...");
   });
 
+  it("joins streamed text chunks and separates messages", () => {
+    const chunk = (messageId, text) => ({
+      type: "session_update",
+      params: { update: {
+        sessionUpdate: "agent_thought_chunk", messageId, content: { type: "text", text },
+      } },
+    });
+    assert.strictEqual(
+      extractThinking([chunk("a", "I've"), chunk("a", " got it"), chunk("b", "Next")], null),
+      "I've got it\nNext",
+    );
+  });
+
   it("extracts thinking from response reasoning blocks", () => {
     const response = {
       stopReason: "end_turn",
@@ -163,14 +181,14 @@ describe("ACP - extractThinking", () => {
 describe("ACP - inferAcpExitCode", () => {
   it("returns 0 for successful end_turn with normal output", () => {
     assert.strictEqual(
-      inferAcpExitCode("copilot", { stopReason: "end_turn" }, "hello", "", ""),
+      inferAcpExitCode("copilot", { stopReason: "end_turn" }, "hello", ""),
       0,
     );
   });
 
   it("returns 1 for non-end_turn stopReason", () => {
     assert.strictEqual(
-      inferAcpExitCode("copilot", { stopReason: "refusal" }, "no", "", ""),
+      inferAcpExitCode("copilot", { stopReason: "refusal" }, "no", ""),
       1,
     );
   });
@@ -181,7 +199,6 @@ describe("ACP - inferAcpExitCode", () => {
         "copilot",
         { stopReason: "end_turn" },
         "Error: You have exceeded your monthly quota (Request ID: x)",
-        "",
         "",
       ),
       1,
@@ -195,6 +212,17 @@ describe("ACP - inferAcpExitCode", () => {
         { stopReason: "end_turn" },
         "You have exceeded your monthly quota (Request ID: x)",
         "",
+      ),
+      1,
+    );
+  });
+
+  it("returns 1 for a current Copilot AI credits message", () => {
+    assert.strictEqual(
+      inferAcpExitCode(
+        "copilot",
+        { stopReason: "end_turn" },
+        "You've run out of your included AI credits for the month.",
         "",
       ),
       1,
@@ -208,10 +236,180 @@ describe("ACP - inferAcpExitCode", () => {
         { stopReason: "end_turn" },
         "Docs mention You have exceeded your monthly quota in billing FAQ.",
         "",
-        "",
       ),
       0,
     );
+  });
+});
+
+describe("ACP - Error: detection", () => {
+  async function runTurn(provider, ...messages) {
+    const client = { notifications: [] };
+    const push = (sessionUpdate, text, messageId) => client.notifications.push({
+      type: "session_update",
+      params: { update: { sessionUpdate, messageId, content: { type: "text", text } } },
+    });
+    return send({
+      closed: false,
+      client,
+      deadline: Infinity,
+      childStderr: () => "",
+      sessionId: "session-1",
+      provider,
+      childExitCode: () => null,
+      connection: {
+        prompt: async () => {
+          push("agent_thought_chunk", "Error: only a thought", "t1");
+          for (const [text, messageId] of messages) push("agent_message_chunk", text, messageId);
+          return { stopReason: "end_turn" };
+        },
+      },
+    }, "hello");
+  }
+
+  it("ignores Error: lines in Copilot replies and thinking", async () => {
+    const result = await runTurn("copilot", ["The log shows:\nError: disk full", "m1"]);
+    assert.strictEqual(result.exitCode, 0);
+    assert.strictEqual(result.stderr, "Error: only a thought");
+    assert.strictEqual(result.diagnostics, "");
+  });
+
+  it("detects a Copilot error chunk that follows a notice chunk", async () => {
+    const result = await runTurn("copilot", ["Warning: notice"], ["Error: 400 bad request"]);
+    assert.strictEqual(result.exitCode, 1);
+  });
+
+  it("ignores a Copilot reply that starts with quota text", async () => {
+    const result = await runTurn("copilot", ["You've reached your weekly rate limit means...", "m1"]);
+    assert.strictEqual(result.exitCode, 0);
+  });
+
+  it("detects a Copilot quota notice without the Error: prefix", async () => {
+    const result = await runTurn("copilot", ["Info: notice"], ["You've reached your weekly rate limit."]);
+    assert.strictEqual(result.exitCode, 1);
+  });
+
+  it("detects only the trailing indented error chunk from Cursor", async () => {
+    const reply = await runTurn("cursor", ["The log shows:\n"], ["Error: disk full"]);
+    assert.strictEqual(reply.exitCode, 0);
+    const failed = await runTurn("cursor", ["partial answer"], ["  Error: ConnectError: reset"]);
+    assert.strictEqual(failed.exitCode, 1);
+  });
+
+  it("detects only a lone error chunk from Gemini", async () => {
+    const reply = await runTurn("gemini", ["The log shows:\n"], ["Error: disk full"]);
+    assert.strictEqual(reply.exitCode, 0);
+    const failed = await runTurn("gemini", ["Error: slash command failed"]);
+    assert.strictEqual(failed.exitCode, 1);
+  });
+});
+
+describe("ACP - timeout recovery", () => {
+  it("cancels the turn, keeps the process and returns partial output", async () => {
+    const client = { notifications: [] };
+    const signals = [];
+    let finishPrompt;
+    const session = {
+      closed: false,
+      client,
+      deadline: Date.now() + 50,
+      childStderr: () => "",
+      sessionId: "session-1",
+      provider: "copilot",
+      childExitCode: () => null,
+      child: { kill: (sig) => signals.push(sig) },
+      connection: {
+        prompt: () => new Promise((resolve) => {
+          client.notifications.push({ type: "session_update", params: { update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "partial" },
+            messageId: "m1",
+          } } });
+          finishPrompt = resolve;
+        }),
+        cancel: async () => {
+          client.notifications.push({ type: "session_update", params: { update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "Info: Operation cancelled by user" },
+          } } });
+          finishPrompt({ stopReason: "cancelled" });
+        },
+      },
+    };
+
+    const result = await send(session, "hello");
+
+    assert.strictEqual(result.timedOut, true);
+    assert.strictEqual(result.stdout, "partial");
+    assert.deepStrictEqual(signals, []);
+    assert.ok(!session.broken);
+  });
+
+  it("restarts the agent and loads the same session when cancel fails", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wrapper-acp-"));
+    const agent = path.join(dir, "agent.js");
+    // First process hangs and dies on cancel; a process that loaded the session answers.
+    fs.writeFileSync(agent, `
+      let loaded = "";
+      const write = (m) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...m }) + "\\n");
+      require("readline").createInterface({ input: process.stdin }).on("line", (line) => {
+        const { id, method, params } = JSON.parse(line);
+        if (method === "initialize") write({ id, result: { protocolVersion: 1 } });
+        if (method === "session/new") write({ id, result: { sessionId: "s1" } });
+        if (method === "session/load") { loaded = params.sessionId; write({ id, result: {} }); }
+        if (method === "session/cancel") process.exit(0);
+        if (method === "session/prompt" && loaded) {
+          write({ method: "session/update", params: { sessionId: loaded, update: {
+            sessionUpdate: "agent_message_chunk", messageId: "m1",
+            content: { type: "text", text: "resumed " + loaded } } } });
+          write({ id, result: { stopReason: "end_turn" } });
+        }
+      });
+    `);
+
+    const session = await createSession({ command: `node ${agent}`, timeout: 10 });
+    try {
+      session.deadline = Date.now() + 200;
+      const first = await send(session, "hello");
+      assert.strictEqual(first.timedOut, true);
+
+      session.deadline = Date.now() + 10_000;
+      const second = await send(session, "hello");
+      assert.strictEqual(second.stdout, "resumed s1");
+      assert.strictEqual(second.exitCode, 0);
+    } finally {
+      await closeSession(session);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("reports a timeout when reloading the session exceeds the deadline", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wrapper-acp-"));
+    const agent = path.join(dir, "agent.js");
+    // Answers initialize only, so session/load never returns.
+    fs.writeFileSync(agent, `
+      require("readline").createInterface({ input: process.stdin }).on("line", (line) => {
+        const { id, method } = JSON.parse(line);
+        if (method === "initialize") {
+          process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result: { protocolVersion: 1 } }) + "\\n");
+        }
+      });
+    `);
+
+    try {
+      const result = await send({
+        closed: false,
+        broken: true,
+        command: `node ${agent}`,
+        provider: "copilot",
+        sessionId: "s1",
+        deadline: Date.now() + 500,
+        childStderr: () => "",
+      }, "hello");
+      assert.strictEqual(result.timedOut, true);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

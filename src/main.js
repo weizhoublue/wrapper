@@ -302,7 +302,8 @@ async function main() {
         }
 
         if (lastResult.exitCode && lastResult.exitCode !== 0) {
-          if (opts.quota && isQuotaExceeded(agent.type, lastResult.stdout, lastResult.stderr)) {
+          // Providers that put thinking in stderr also return diagnostics without it.
+          if (opts.quota && isQuotaExceeded(agent.type, lastResult.stdout, lastResult.diagnostics ?? lastResult.stderr)) {
             const pattern = LimitMsg[agent.type];
             logAttemptOutput(agent.commandName, attempt + 1, lastResult.stdout, lastResult.stderr);
             log.error("agent %s attempt session %d: quota exceeded — /%s/i matched",

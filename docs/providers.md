@@ -50,7 +50,7 @@ opencode run --standalone --auto --format json
 | Gemini | ACP | `agentclientprotocol/sdk` | `--acp`, `--approval-mode=yolo`, `--skip-trust` | ACP `session/load` 协议方法 | 同上 |
 | Cursor | ACP | `agentclientprotocol/sdk` | `--yolo`, `--approve-mcps`, `acp` | ACP `session/load` 协议方法 | 同上 |
 | agy | spawn 子进程 + log 提取 | 无 | `--dangerously-skip-permissions`, `--log-file`, `--print` | `--conversation <id>` CLI flag | 真实 OS 退出码 |
-| opencode | spawn 子进程 + 二进制调用 NDJSON | 无 | `run`, `--format json`, `--auto`, `--standalone` | `--session <id>` CLI flag | 真实 OS 退出码 + JSON error 事件 |
+| opencode | spawn 子进程 + 二进制调用 NDJSON | 无 | `run`, `--format json`, `--auto`, `--thinking`, `--standalone` | `--session <id>` CLI flag | 真实 OS 退出码 + JSON error 事件 |
 
 ## Claude
 
@@ -230,12 +230,24 @@ ACP prompt RPC 成功时，agent CLI 子进程通常仍在运行，**不会**自
 | 信号 | exitCode |
 |------|----------|
 | `stopReason !== end_turn`（如 `refusal`、`max_tokens`） | 1 |
-| stdout/stderr 以 `Error:` 开头 | 1 |
-| stdout/stderr **行首**命中该 provider 的 `LimitMsg` 模式 | 1 |
+| 子进程 stderr 或错误文本有以 `Error:` 开头的行。错误文本按 provider 提取，见下文 | 1 |
+| quota 文案命中该 provider 的 `LimitMsg` 模式。Copilot：错误文本任一行开头或子进程 stderr 开头；Gemini / Cursor：stdout 开头或子进程 stderr 开头 | 1 |
 | 子进程在 session 期间退出 | 透传子进程码 |
 | 否则 | 0 |
 
-wrapper 的 `-q` 配额检测在 **`exitCode !== 0` 且全文命中 `LimitMsg`** 时才判定为 206，避免正常回答正文中偶现限额文案时误判。
+错误文本只包含 agent CLI 上报的错误，不包含模型回复：
+
+| Provider | 错误文本 |
+|----------|----------|
+| Copilot | 不带 `messageId` 的 `agent_message_chunk`（模型回复带 `messageId`） |
+| Cursor | 本次 turn 的最后一个 `agent_message_chunk`，且以两个空格加 `Error: ` 开头 |
+| Gemini | 本次 turn 只收到一个 `agent_message_chunk` 时取该 chunk，否则为空 |
+
+Cursor / Gemini 的模型回复也不带 `messageId`，上述规则依据 Cursor agent 2026.12.23 和 Gemini CLI 0.43.0 的实现。
+
+wrapper 的 `-q` 配额检测在 **`exitCode !== 0` 且 stdout 或 agent 诊断输出命中 `LimitMsg`** 时才判定为 206，避免正常回答正文中偶现限额文案时误判。诊断输出是子进程 stderr 或错误事件，不包含 thinking（适用于全部 provider）。
+
+`LimitMsg.copilot` 匹配 AI credits 用尽、additional usage limit、weekly rate limit、session rate limit 和旧版 monthly quota 文案。普通短时限流（`You've hit your rate limit`）不算 quota。
 
 ### 交互原理
 
@@ -305,7 +317,7 @@ wrapper                     @agentclientprotocol/sdk         copilot --acp 进�
   - `readTextFile()` / `writeTextFile()`：允许 agent 读写文件系统
 - **Session ID**：resume 模式下 session ID 保持原值不变，new 模式下由 `session/new` 返回
 - **文本提取**：从 session_update notifications 和 prompt 响应中提取 text / thinking blocks
-- **超时**：main 每次 attempt 前重置 deadline；send 时按剩余时间限制 prompt
+- **超时**：main 每次 attempt 前重置 deadline；send 时按剩余时间限制 prompt。超时后发 `session/cancel`，并返回已收到的 text / thinking。agent 进程保留，`-r` 重试沿用同一 session。agent 5 秒内未响应 cancel 时，wrapper 杀掉进程，下次 `send` 启动新进程并用 `session/load` 加载同一 session；重新连接也超时时，本次 attempt 按超时处理。`session/cancel` 能中断 Copilot 的同步 shell 命令，但不会终止后台（async）shell，下一次 prompt 会等它结束，重试可能再次超时
 
 ### 升级方式
 
@@ -477,9 +489,10 @@ OpenCode CLI 的 `opencode run` 支持非交互单次执行；加 `--format json
 | `run` | 非交互单次执行（否则进入 TUI） |
 | `--format json` | NDJSON 事件流，含 sessionID |
 | `--auto` | 自动批准权限（配置中显式 deny 的仍会被拒绝） |
+| `--thinking` | 输出 `reasoning` 事件，wrapper 写入 stderr（命令中已有 `--no-thinking` 时不注入） |
 | `--standalone` | 使用本次 run 私有的 server，而不是连接后台 service（命令中已有 `--server` 时不注入，二者互斥） |
 
-示例：`opencode` → `opencode run --format json --auto --standalone`
+示例：`opencode` → `opencode run --format json --auto --thinking --standalone`
 
 命令中已有的 flag 按 `--flag value` 和 `--flag=value` 两种写法识别（`--session` 还识别 `-s`），不会重复注入；v2 遇到重复 flag 会直接报错。
 
@@ -492,6 +505,8 @@ OpenCode v2 遇到订阅额度耗尽会立即失败（不重试），error 事�
 ### Session Resume（`-s`）
 
 指定 `-s ses_...` 时，wrapper 注入 `--session <id>`（与 `opencode run --session` 一致）。Session ID 由 JSON 事件中的 `sessionID` 字段提供。v2 中 id 不存在时会用该 id 新建空 session（不报错）；恢复已有 session 时在该 session 原来的目录中运行。
+
+未指定 `-s` 且命令中没有 `--session` / `-s` / `--continue` / `-c` 时，wrapper 预先生成一个 `ses_` 开头的 id 并注入 `--session`。这样即使首次 attempt 超时前没有任何 JSON 事件，`-r` 重试仍使用同一个 session id。预生成的 id 只在超时时写入 wrapper 输出；OpenCode 启动即失败且没有任何事件时，wrapper 不输出 session id。
 
 已知限制见 [opencode-v2-known-issues.md](./opencode-v2-known-issues.md)。
 
